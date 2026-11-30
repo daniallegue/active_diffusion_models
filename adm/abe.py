@@ -96,6 +96,12 @@ class ABEConfig:
     distill_size: int = 1024
     distill_check_every: int = 50
     trust_samples: int = 256         # paths for the Girsanov KL estimate
+    mixture_teacher: bool = True     # "mixture": regress the anchor half onto the frozen old model, not its samples
+    mixture_backtrack: int = 3       # "mixture": max halvings of the step theta_old -> theta_new while KL > tol rho
+    mixture_kl_tol: float = 1.5      # "mixture": backtrack while the measured path KL exceeds tol * rho
+    mixture_resample: bool = True    # "mixture": fresh smoothed draws from the weighted particles every batch
+    mixture_bandwidth_scale: float = 0.5  # "mixture_resample": h = scale * median NN spacing, at least smooth_bandwidth
+    mixture_ess_ref: float = 64.0    # "mixture_resample": alpha_eff = alpha min(1, ESS / ref); 0 keeps alpha
 
     # Diagnostics
     diagnostic_substeps: int = 8     # Brownian bridge points between states for crossing diagnostics
@@ -116,6 +122,9 @@ class ABEConfig:
 
         if self.trust == "mixture" and self.trust_radius <= 0:
             raise ValueError(f"the mixture trust region needs trust_radius > 0, got {self.trust_radius}")
+
+        if self.mixture_kl_tol <= 0:
+            raise ValueError(f"mixture_kl_tol must be positive, got {self.mixture_kl_tol}")
 
         if self.disperse_steps < 1:
             raise ValueError(f"disperse_steps must be at least 1, got {self.disperse_steps}")
@@ -698,34 +707,181 @@ class ABELoop(ExploreLoop[D]):
         target = cat([bridge_endpoints, anchor])
         info.update(target=target, target_bridge=len(bridge_endpoints))
         if self.abe.trust == "mixture":
-            return {**info, **self.distill_mixture(target.to("cpu"))}
+            num_bridge = len(bridge_endpoints)
+            fixed_bridge = bridge_endpoints
+            return {**info, **self.distill_mixture(
+                lambda n: take(fixed_bridge, torch.randint(num_bridge, (n,), device=self.device)),
+                anchor, num_bridge / max(1, len(target)), target=target.to("cpu"),
+            )}
 
         return {**info, **self.distill_penalized(target.to("cpu"))}
 
-    def distill_mixture(self, target: D) -> dict[str, Any]:
-        """Trains by plain flow matching on alpha M_1 + (1 - alpha) mu_theta, whose KL to mu_theta is <= rho.
+    def distill_resampled(self, particles: D, weights: torch.Tensor, positives: D, anchor: D) -> dict[str, Any]:
+        """Mixture distillation whose bridge part is a smoothed weighted particle set, not a fixed sample of it.
 
-        :param target: Distillation target latents.
-        :return: Diagnostics; the path KL is measured once at the end unless distill_check_every is 0.
+        :param particles: Bridge particles, e.g. the weighted pool or bridge endpoints.
+        :param weights: Their weights, normalised or not.
+        :param positives: Verified positives, added to the bridge part.
+        :param anchor: Model samples for the anchor part.
+        :return: Diagnostics.
         """
-        measure = self.abe.distill_check_every > 0
-        old_model = copy.deepcopy(self.base_model).eval().requires_grad_(False) if measure else None
+        cfg = self.abe
+        safe = self.confidently_valid(particles).float()
+        w = weights.to(self.device).float() * safe
+        safe_mass = (w.sum() / weights.sum().clamp_min(1e-12)).item()
+        info: dict[str, Any] = {"safe_ends": safe_mass}
 
-        train_base_model(
-            self.base_model,
-            self._ft_optimizer(),
-            [target],
-            steps=self.config.ft_steps,
-            batch_size=self.config.ft_batch_size,
-            accumulate_steps=self.config.ft_accumulate_steps,
-            pbar=False,
-        )
+        # Positives weigh as in the fixed-sample version: one draw each next to alpha N safe endpoints
+        num_pos = len(positives)
+        nominal = cfg.mixture_alpha * cfg.distill_size * safe_mass
+        pos_share = num_pos / (nominal + num_pos) if num_pos > 0 else 0.0
+        parts = [w / w.sum() * (1 - pos_share) if w.sum() > 0 else w]
+        if num_pos > 0:
+            parts.append(torch.full((num_pos,), pos_share / num_pos, device=self.device))
+            if w.sum() == 0:
+                parts[-1] = parts[-1] / pos_share
+        pw = torch.cat(parts)
+        points = cat([particles, positives]) if num_pos > 0 else particles
+
+        keep = (pw > 0).nonzero().squeeze(1)
+        if len(keep) == 0:
+            return {**info, "distill_steps": 0, "distill_moved": 0.0, "mixture_alpha_eff": 0.0}
+
+        points, pw = take(points, keep), pw[keep] / pw[keep].sum()
+        ess = 1.0 / (pw ** 2).sum().item()
+        alpha_eff = cfg.mixture_alpha * (min(1.0, ess / cfg.mixture_ess_ref) if cfg.mixture_ess_ref > 0 else 1.0)
+        h = self._bridge_bandwidth(points)
+        info.update(bridge_ess=ess, mixture_alpha_eff=alpha_eff, bridge_h=h, target_bridge=len(points))
+
+        def sample_bridge(n: int) -> D:
+            idx = torch.multinomial(pw, n, replacement=True)
+            return self.disperse(take(points, idx), h, reference="gaussian")
+
+        return {**info, **self.distill_mixture(sample_bridge, anchor.to(self.device), alpha_eff)}
+
+    @torch.no_grad()
+    def _bridge_bandwidth(self, points: D) -> float:
+        """:return: mixture_bandwidth_scale times the median nearest-neighbour distance, at least smooth_bandwidth."""
+        h = self.abe.smooth_bandwidth
+        if self.abe.mixture_bandwidth_scale <= 0 or not isinstance(points, DDTensor) or len(points) < 2:
+            return h
+
+        x = self._flat(points)
+        if len(x) > 2048:
+            x = x[torch.randperm(len(x), device=x.device)[:2048]]
+        d = torch.cdist(x, x)
+        d.fill_diagonal_(float("inf"))
+        return max(h, self.abe.mixture_bandwidth_scale * d.min(1).values.median().item())
+
+    def distill_mixture(
+        self, sample_bridge: Callable[[int], D], anchor: D, bridge_frac: float, target: Optional[D] = None,
+    ) -> dict[str, Any]:
+        """Trains by flow matching on alpha M_1 + (1 - alpha) mu_theta, whose KL to mu_theta is <= rho.
+
+        :param sample_bridge: Draws n latents of the bridge part.
+        :param anchor: Model samples of the anchor part.
+        :param bridge_frac: Share of the bridge part in every batch, alpha or less.
+        :param target: The whole fixed target; without the teacher, plain flow matching on it reproduces
+            the original mixture exactly.
+        :return: Diagnostics; the path KL is measured at the end unless distill_check_every is 0.
+        """
+        cfg = self.abe
+        measure = cfg.distill_check_every > 0
+        need_old = measure or cfg.mixture_teacher
+        old_model = copy.deepcopy(self.base_model).eval().requires_grad_(False) if need_old else None
+
+        info: dict[str, Any] = {"distill_steps": self.config.ft_steps, "mixture_alpha": cfg.mixture_alpha}
+        if target is not None and not cfg.mixture_teacher:
+            train_base_model(
+                self.base_model,
+                self._ft_optimizer(),
+                [target],
+                steps=self.config.ft_steps,
+                batch_size=self.config.ft_batch_size,
+                accumulate_steps=self.config.ft_accumulate_steps,
+                pbar=False,
+            )
+        else:
+            teacher = old_model if cfg.mixture_teacher else None
+            info.update(self._train_mixture(sample_bridge, anchor, bridge_frac, teacher))
         self.base_model.eval()
 
-        info: dict[str, Any] = {"distill_steps": self.config.ft_steps, "mixture_alpha": self.abe.mixture_alpha}
-        if old_model is not None:
-            info["distill_moved"] = self.path_kl(old_model, self.base_model)
+        if not measure:
+            return info
+
+        kl = self.path_kl(old_model, self.base_model)
+        info["distill_moved_raw"] = kl
+        eta, backtracks = 1.0, 0
+        if cfg.mixture_backtrack > 0 and kl > cfg.mixture_kl_tol * cfg.trust_radius:
+            old_state = old_model.state_dict()
+            new_state = {k: v.detach().clone() for k, v in self.base_model.state_dict().items()}
+            while backtracks < cfg.mixture_backtrack and kl > cfg.mixture_kl_tol * cfg.trust_radius:
+                eta *= 0.5
+                backtracks += 1
+                self.base_model.load_state_dict({
+                    k: old_state[k] + eta * (v - old_state[k]) if v.is_floating_point() else v
+                    for k, v in new_state.items()
+                })
+                kl = self.path_kl(old_model, self.base_model)
+
+        info.update(distill_moved=kl, distill_eta=eta, distill_backtracks=backtracks)
         return info
+
+    def _train_mixture(
+        self, sample_bridge: Callable[[int], D], anchor: D, bridge_frac: float, teacher: Optional[BaseModel[D]],
+    ) -> dict[str, float]:
+        """Flow matching on the bridge part, and on the anchor part either flow matching or teacher regression.
+
+        Every batch draws its bridge count from Binomial(batch_size, bridge_frac), so the bridge part has
+        mass bridge_frac in expectation even when bridge_frac * batch_size < 1.
+
+        :param sample_bridge: Draws n latents of the bridge part.
+        :param anchor: Model samples of the anchor part.
+        :param bridge_frac: Mixture weight of the bridge part.
+        :param teacher: Frozen old model to regress the anchor part onto, or None for flow matching.
+        :return: Mean per-sample losses of the two parts.
+        """
+        model = self.base_model
+        bs = self.config.ft_batch_size
+        accumulate_steps = self.config.ft_accumulate_steps
+        frac = bridge_frac if len(anchor) > 0 else 1.0
+        counts = torch.distributions.Binomial(bs, torch.tensor(float(frac))).sample((self.config.ft_steps,)).long()
+
+        opt = self._ft_optimizer()
+        bridge_sum = anchor_sum = 0.0
+        bridge_n = anchor_n = 0
+        model.train()
+        opt.zero_grad()
+        for step in range(1, self.config.ft_steps + 1):
+            n_bridge = int(counts[step - 1])
+            n_anchor = bs - n_bridge
+            loss = torch.zeros((), device=self.device)
+            if n_bridge > 0:
+                bridge_loss = model.train_loss(sample_bridge(n_bridge).to(self.device)).sum()
+                loss = loss + bridge_loss
+                bridge_sum += bridge_loss.item()
+                bridge_n += n_bridge
+
+            if n_anchor > 0:
+                x1 = take(anchor, torch.randint(len(anchor), (n_anchor,), device=self.device)).to(self.device)
+                if teacher is None:
+                    anchor_loss = model.train_loss(x1).sum()
+                else:
+                    t = torch.rand(n_anchor, device=self.device)
+                    xt = model.scheduler.alpha(x1, t) * x1 + model.scheduler.beta(x1, t) * x1.randn_like()
+                    anchor_loss = model.train_loss(teacher_endpoint(teacher, xt, t), xt=xt, t=t).sum()
+                loss = loss + anchor_loss
+                anchor_sum += anchor_loss.item()
+                anchor_n += n_anchor
+
+            (loss / (bs * accumulate_steps)).backward()
+            if step % accumulate_steps == 0:
+                # Same clipping as `train_base_model`
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 0.1)
+                opt.step()
+                opt.zero_grad()
+
+        return {"distill_fm": bridge_sum / max(1, bridge_n), "distill_anchor": anchor_sum / max(1, anchor_n)}
 
     def distill_penalized(self, target: D) -> dict[str, Any]:
         """Trains with L_FM + mu KL(P_old || P_new), adapting mu to keep the KL near rho.
@@ -1013,11 +1169,20 @@ class ABELoop(ExploreLoop[D]):
                     )
                     metrics.update(lineage_info)
 
-                num_bridge = round(cfg.mixture_alpha * cfg.distill_size) if cfg.trust == "mixture" else cfg.distill_size
-                bridge_endpoints = self.propose(num_bridge, target, distill_weights)
-                # The mixture's anchor reuses the pool's model samples, which costs no extra sampling
-                anchor = source if cfg.trust == "mixture" else None
-                distilled = self.distill(bridge_endpoints, distill_positives, anchor=anchor)
+                if cfg.trust == "mixture" and cfg.mixture_resample:
+                    # The weighted pool itself, or bridge endpoints of the pool's model samples: no extra sampling
+                    if cfg.bridge == "none":
+                        particles, particle_w = target, distill_weights
+                    else:
+                        particles = self.simulate_bridge(source)  # type: ignore[arg-type]
+                        particle_w = torch.ones(len(particles), device=self.device)
+                    distilled = self.distill_resampled(particles, particle_w, distill_positives, source)
+                else:
+                    num_bridge = round(cfg.mixture_alpha * cfg.distill_size) if cfg.trust == "mixture" else cfg.distill_size
+                    bridge_endpoints = self.propose(num_bridge, target, distill_weights)
+                    # The mixture's anchor reuses the pool's model samples, which costs no extra sampling
+                    anchor = source if cfg.trust == "mixture" else None
+                    distilled = self.distill(bridge_endpoints, distill_positives, anchor=anchor)
                 metrics.update({k: v for k, v in distilled.items() if k not in ("target", "target_bridge")})
                 if self._diagnose:
                     history.append({k: metrics[k] for k in HISTORY_KEYS if k in metrics})
@@ -1294,6 +1459,34 @@ def sample_clock(
     raise ValueError(f"unknown reference {reference}")
 
 
+@torch.no_grad()
+def teacher_endpoint(model: BaseModel[D], xt: D, t: torch.Tensor) -> D:
+    """Converts a model's prediction at x_t into the endpoint x1_hat its own train_loss would regress to.
+
+    :param model: Teacher model.
+    :param xt: Noisy latents.
+    :param t: Times, shape (n,).
+    :return: Teacher endpoint.
+    """
+    if model.output_type == "endpoint":
+        # Matches the call inside FlowMol's train_loss; other models ignore the keywords
+        return model(xt, t, apply_softmax=False, remove_com=False)
+
+    pred = model(xt, t)
+    sched = model.scheduler
+    alpha, beta = sched.alpha(xt, t), sched.beta(xt, t)
+    if model.output_type == "velocity":
+        # v = a' x1 + b' x0 and x_t = a x1 + b x0, so (b v - b' x_t) = (b a' - b' a) x1
+        alpha_dot, beta_dot = sched.alpha_dot(xt, t), sched.beta_dot(xt, t)
+        return (beta * pred - beta_dot * xt) / (beta * alpha_dot - beta_dot * alpha)
+    if model.output_type == "epsilon":
+        return (xt - beta * pred) / alpha
+    if model.output_type == "score":
+        return (xt + beta * beta * pred) / alpha
+
+    raise ValueError(f"unknown output type {model.output_type!r}")
+
+
 def effective_sample_size(weights: torch.Tensor) -> float:
     """Computes the ESS of normalised weights.
 
@@ -1457,6 +1650,17 @@ def add_abe_args(parser: argparse.ArgumentParser):
     parser.add_argument("--abe_distill_size", type=int, default=defaults.distill_size)
     parser.add_argument("--abe_distill_check_every", type=int, default=defaults.distill_check_every)
     parser.add_argument("--abe_trust_samples", type=int, default=defaults.trust_samples)
+    parser.add_argument("--abe_mixture_teacher", action=argparse.BooleanOptionalAction, default=defaults.mixture_teacher,
+                        help="'mixture': regress the anchor onto the frozen old model's velocity instead of its samples")
+    parser.add_argument("--abe_mixture_backtrack", type=int, default=defaults.mixture_backtrack,
+                        help="'mixture': max halvings of the parameter step while the path KL exceeds tol * rho; 0 disables")
+    parser.add_argument("--abe_mixture_kl_tol", type=float, default=defaults.mixture_kl_tol)
+    parser.add_argument("--abe_mixture_resample", action=argparse.BooleanOptionalAction, default=defaults.mixture_resample,
+                        help="'mixture': draw fresh smoothed bridge points every batch from the weighted particles")
+    parser.add_argument("--abe_mixture_bandwidth_scale", type=float, default=defaults.mixture_bandwidth_scale,
+                        help="Bandwidth h as a multiple of the particles' median NN spacing; 0 keeps smooth_bandwidth")
+    parser.add_argument("--abe_mixture_ess_ref", type=float, default=defaults.mixture_ess_ref,
+                        help="alpha_eff = alpha min(1, ESS / ref) for the resampled bridge; 0 disables")
 
 
 if __name__ == "__main__":

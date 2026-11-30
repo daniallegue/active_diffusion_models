@@ -25,9 +25,18 @@ def _tagged(name: str, tag: str) -> str:
     return f"{base}+{tag}@{ref}" if ref else f"{name}+{tag}"
 
 
-# +mix: the mixture trust region; +surf: the reference as Brownian motion on the terrain surface
+# +mix: the mixture trust region as first run (fixed point targets); +mixtb: the anchor regressed onto the
+# old model and backtracking to rho; +mixrs: that plus fresh smoothed bridge draws and alpha scaled by the ESS;
+# +surf: the reference as Brownian motion on the terrain surface
+_MIX_LEGACY = {"abe_trust": "mixture", "abe_mixture_teacher": False, "abe_mixture_backtrack": 0, "abe_mixture_resample": False}
+_MIX_TB = {**_MIX_LEGACY, "abe_mixture_teacher": True, "abe_mixture_backtrack": 3}
+_MIX_RS = {**_MIX_TB, "abe_mixture_resample": True}
 _ABE = {k: v for k, v in _BASE_ARMS.items() if v["method"] == "abe"}
-_MIX = {_tagged(k, "mix"): {**v, "abe_trust": "mixture"} for k, v in _ABE.items()}
+_MIX = {
+    _tagged(k, tag): {**v, **flags}
+    for k, v in _ABE.items()
+    for tag, flags in (("mix", _MIX_LEGACY), ("mixtb", _MIX_TB), ("mixrs", _MIX_RS))
+}
 _SURF = {_tagged(k, "surf"): {**v, "terrain_dispersal": "surface"} for k, v in {**_ABE, **_MIX}.items()}
 ALL_ARMS = {**_BASE_ARMS, **_MIX, **_SURF}
 
