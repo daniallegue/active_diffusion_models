@@ -1,15 +1,3 @@
-"""Draws the reachability domains, straight from `adm.setups.domains`.
-
-The figure is generated from the same objects the sweep runs on, so it cannot drift from the
-geometry it documents: the valid region is `Domain.boxes`, the shaded band is `Domain.crossed`
-evaluated on a grid, and the dashed path is `Domain.route`. Nothing here is hand-drawn.
-
-    python -m adm.evaluation.plot_domains --out reports/reachability/figures
-
-`domains` itself needs only torch, but importing it goes through `adm/setups/__init__.py`,
-which loads every setup, so this still needs the full environment until that package is made lazy.
-"""
-
 from pathlib import Path
 import argparse
 
@@ -24,8 +12,7 @@ from matplotlib.patches import Rectangle  # noqa: E402
 from ..setups import domains  # noqa: E402
 
 
-# Slots 1 and 3 of the reference categorical palette, plus a reserved critical red for the
-# forbidden band. Every element is also directly labelled, so identity is never colour alone.
+# Palette slots 1 and 3, plus a reserved red for the forbidden band
 SOURCE = "#2a78d6"
 TARGET = "#1baf7a"
 FORBIDDEN = "#e34948"
@@ -37,12 +24,17 @@ SURFACE = "#fcfcfb"
 
 
 def draw(ax, domain: domains.Domain, title: str, extent=None, grid: int = 420):
-    # A shared extent across panels, so the two geometries are directly comparable and equal aspect
-    # does not give them different sizes.
+    """Draws a domain's boxes, forbidden band, route and straight line, all derived from the Domain.
+
+    :param ax: Matplotlib axes.
+    :param domain: Domain to draw.
+    :param title: Panel title.
+    :param extent: Shared (xmin, xmax, ymin, ymax), or None for the domain's own.
+    :param grid: Resolution of the forbidden-band raster.
+    """
     xmin, xmax, ymin, ymax = extent if extent is not None else domain.view_extent
 
-    # The forbidden band, computed rather than drawn: exactly `Domain.crossed`, the mass that can
-    # only have arrived by crossing, which is what `frac_shortcut` counts.
+    # The forbidden band is exactly Domain.crossed, evaluated on a grid
     xs = torch.linspace(xmin, xmax, grid)
     ys = torch.linspace(ymin, ymax, grid)
     gx, gy = torch.meshgrid(xs, ys, indexing="ij")
@@ -108,6 +100,13 @@ def draw(ax, domain: domains.Domain, title: str, extent=None, grid: int = 420):
 
 
 def main(out: Path, width: float, length: float, gap: float):
+    """Draws the corridor and hook side by side to geometry.png.
+
+    :param out: Output directory.
+    :param width: Channel width.
+    :param length: Channel length.
+    :param gap: Hook gap.
+    """
     corridor = domains.corridor(width, length)
     hook = domains.hook(width, length, gap)
 
@@ -142,7 +141,7 @@ def main(out: Path, width: float, length: float, gap: float):
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(description="Draws the reachability domains")
     ap.add_argument("--out", type=Path, default=Path("reports/reachability/figures"))
     ap.add_argument("--width", type=float, default=0.2)
     ap.add_argument("--length", type=float, default=1.5)

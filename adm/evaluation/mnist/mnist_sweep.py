@@ -24,14 +24,29 @@ ARMS: dict[str, dict[str, Any]] = {
 
 
 def grid(args: argparse.Namespace) -> list[tuple[str, int]]:
+    """Lists the sweep's cells.
+
+    :param args: Sweep arguments.
+    :return: (arm, seed) of every cell.
+    """
     return [(a, s) for a in args.arms for s in args.seeds]
 
 
 def base_ckpt(args: argparse.Namespace, seed: int) -> Path:
+    """Locates the base model of a seed.
+
+    :param args: Sweep arguments.
+    :param seed: Seed.
+    :return: Checkpoint path.
+    """
     return args.dir / "base_models" / f"seed{seed}.pt"
 
 
 def pretrain(args: argparse.Namespace):
+    """Pre-trains the base model of every seed, so array tasks share one copy.
+
+    :param args: Sweep arguments.
+    """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     for seed in args.seeds:
         ckpt = base_ckpt(args, seed)
@@ -45,6 +60,12 @@ def pretrain(args: argparse.Namespace):
 
 
 def run_cell(args: argparse.Namespace, arm: str, seed: int):
+    """Runs one cell and saves its result, final samples and query trace.
+
+    :param args: Sweep arguments.
+    :param arm: Arm name in ARMS.
+    :param seed: Seed.
+    """
     name = f"{arm}_seed{seed}"
     out = args.dir / "results" / f"{name}.json"
     if out.exists():
@@ -55,8 +76,7 @@ def run_cell(args: argparse.Namespace, arm: str, seed: int):
     method = overrides["method"]
     per_round = args.abe_query_budget if method == "abe" else args.samples_per_iter
     if method == "actflow" and args.equal_budget:
-        # ActFlow spends samples_per_iter queries a round and ABE abe_query_budget, so the same
-        # num_iters would hand them different budgets
+        # ActFlow spends samples_per_iter queries a round and ABE abe_query_budget
         overrides["num_iters"] = max(1, round(args.num_iters * args.abe_query_budget / args.samples_per_iter))
 
     run_dir = args.dir / "runs" / name
@@ -114,6 +134,10 @@ def run_cell(args: argparse.Namespace, arm: str, seed: int):
 
 
 def summarise(dir: Path):
+    """Prints median islands hit, new classes, first hit and island mass per arm.
+
+    :param dir: Sweep directory.
+    """
     rows = [json.loads(p.read_text()) for p in sorted((dir / "results").glob("*.json"))]
     if not rows:
         print("no results yet")
@@ -134,7 +158,11 @@ def summarise(dir: Path):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    """Builds the sweep's parser, one subcommand per uncertainty estimator.
+
+    :return: The parser.
+    """
+    parser = argparse.ArgumentParser(description="Sweep exploration methods over the MNIST latent islands")
     subparsers = parser.add_subparsers(dest="uncertainty_estimator", required=True)
 
     for u_name, u_cls in uncertainty_estimators.items():
@@ -161,6 +189,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(args: argparse.Namespace):
+    """Pre-trains, runs the selected cells and prints the summary.
+
+    :param args: Sweep arguments.
+    """
     if args.pretrain_only:
         pretrain(args)
         return

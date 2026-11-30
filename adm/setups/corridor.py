@@ -19,44 +19,18 @@ from adm.utils import Batch
 
 
 class CorridorProblemSetup(ProblemSetup[DDTensor]):
-    """Two islands joined by a narrow channel, i.e., a $(w, \\ell)$ corridor.
+    """Source island S_0 and target island A joined by a (w, l) corridor, or by a detour in the "hook" geometry."""
 
-    The valid region is $\\Omega_\\star = S_0 \\cup C \\cup A$, laid out along the x-axis:
+    # corridor: S_0 -- C -- A along x; w = 0 leaves disconnected islands a gap l apart.
+    # hook: A sits a Euclidean `gap` above S_0 but is reachable only via arm, riser and arm back (~2l).
+    # S_0 is fixed across (w, l), so one base model checkpoint serves a whole sweep.
 
-        S_0 = [x0 - s, x0]           x [-s/2, s/2]   (source island, pre-training data)
-        C   = [x0, x0 + l]           x [-w/2, w/2]   (corridor)
-        A   = [x0 + l, x0 + l + s]   x [-s/2, s/2]   (target island)
+    def __init__(self, args: dict[str, Any], device: Optional[torch.device] = None):
+        """Reads the geometry from `corridor_*` arguments and builds or loads the base model.
 
-    Every point of C lies within w/2 of the boundary of Omega and the geodesic distance through C
-    from S_0 to A is l, so the width and length of the corridor are controlled directly. The
-    position of S_0 does not depend on (w, l), so the same pre-trained base model can be shared
-    across a sweep via `--corridor_base_ckpt`.
-
-    With w = 0 there is no corridor, and S_0 and A are disconnected islands separated by a gap of l.
-    `frac_between` in the metrics is the fraction of samples between the islands (in the corridor
-    or the gap), which is a measure of spurious mass bridging the islands when w = 0.
-
-    With `geometry="hook"` the target island is moved *above* the source instead, and the only valid
-    route to it runs right along an arm of length l, up a riser, and back left:
-
-        S_0  = [x0 - s, x0]            x [-s/2, s/2]          (unchanged, so the same base model
-        arm  = [x0, x0 + l]            x [-w/2, w/2]           checkpoint is reusable)
-        rise = [x0 + l - w, x0 + l]    x [-w/2, h + s/2]
-        back = [x0 - s, x0 + l]        x [h + s/2 -+ w/2]
-        A    = [x0 - s, x0]            x [h, h + s]
-
-    A is then a Euclidean distance `gap` from S_0 but a geodesic distance of roughly 2l away, and
-    the straight line between them crosses forbidden space. This is the only configuration in which
-    a path cost can be told apart from a terminal reward: in the corridor the shortcut and the valid
-    route are the same line, so "stay valid" and "go straight" coincide and no state cost can
-    discriminate. Here the two disagree while both still end in A, which is exactly the case a tilt
-    on the endpoint cannot express.
-
-    `frac_shortcut` measures mass in the forbidden band directly between S_0 and A, i.e. how much of
-    the model's support crossed rather than travelled.
-    """
-
-    def __init__(self, args: dict[str, Any], device: Optional[torch.device]=None):
+        :param args: Experiment arguments.
+        :param device: Device, or None for CUDA if available.
+        """
         if device is None:
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -95,6 +69,10 @@ class CorridorProblemSetup(ProblemSetup[DDTensor]):
 
     @classmethod
     def add_args(cls, parser: ArgumentParser):
+        """Adds the `corridor_*` arguments.
+
+        :param parser: Parser to extend.
+        """
         parser.add_argument("--corridor_width", type=float, default=0.2)
         parser.add_argument("--corridor_length", type=float, default=1.5)
         parser.add_argument("--corridor_island_size", type=float, default=1.0)
@@ -108,24 +86,28 @@ class CorridorProblemSetup(ProblemSetup[DDTensor]):
 
     @property
     def base_model(self) -> BaseModel[DDTensor]:
+        """:return: Flow model pre-trained on S_0."""
         return self._base_model
 
     @property
     def source_box(self) -> tuple[float, float, float, float]:
+        """:return: (xmin, xmax, ymin, ymax) of S_0."""
         s = self.island_size
         return (self.x0 - s, self.x0, -s / 2, s / 2)
 
     @property
     def corridor_box(self) -> tuple[float, float, float, float]:
+        """:return: (xmin, xmax, ymin, ymax) of the corridor C."""
         return (self.x0, self.x0 + self.length, -self.width / 2, self.width / 2)
 
     @property
     def rise_height(self) -> float:
-        """y of the centre line of the hook's upper arm."""
+        """:return: y of the centre line of the hook's upper arm."""
         return self.island_size / 2 + self.gap + self.island_size / 2
 
     @property
     def target_box(self) -> tuple[float, float, float, float]:
+        """:return: (xmin, xmax, ymin, ymax) of A."""
         s = self.island_size
         if self.geometry == "hook":
             y0 = s / 2 + self.gap
@@ -136,15 +118,15 @@ class CorridorProblemSetup(ProblemSetup[DDTensor]):
 
     @property
     def valid_boxes(self) -> list[tuple[float, float, float, float]]:
-        """Every box of the valid region, in route order."""
+        """:return: Every box of the valid region, in route order."""
         s, w, l = self.island_size, self.width, self.length
         if self.geometry == "hook":
             h = self.rise_height
             return [
                 self.source_box,
-                (self.x0, self.x0 + l, -w / 2, w / 2),                  # arm out
-                (self.x0 + l - w, self.x0 + l, -w / 2, h + w / 2),      # riser
-                (self.x0 - s, self.x0 + l, h - w / 2, h + w / 2),       # arm back
+                (self.x0, self.x0 + l, -w / 2, w / 2),              # arm out
+                (self.x0 + l - w, self.x0 + l, -w / 2, h + w / 2),  # riser
+                (self.x0 - s, self.x0 + l, h - w / 2, h + w / 2),   # arm back
                 self.target_box,
             ]
 
@@ -156,11 +138,7 @@ class CorridorProblemSetup(ProblemSetup[DDTensor]):
 
     @property
     def shortcut_box(self) -> tuple[float, float, float, float]:
-        """The forbidden band an ambient jump would cross: directly between S_0 and A.
-
-        Mass here is the measurable signature of a model that bridged the valid set instead of
-        travelling it, and is the quantity the hook geometry exists to expose.
-        """
+        """:return: The band directly between S_0 and A that a shortcut would cross."""
         s = self.island_size
         if self.geometry == "hook":
             return (self.x0 - s, self.x0, s / 2, s / 2 + self.gap)
@@ -169,7 +147,7 @@ class CorridorProblemSetup(ProblemSetup[DDTensor]):
 
     @property
     def route_polyline(self) -> list[tuple[float, float]]:
-        """Centre line of the valid route, used to measure geodesic progress."""
+        """:return: Centre line of the valid route, used to measure geodesic progress."""
         s, w, l = self.island_size, self.width, self.length
         if self.geometry == "hook":
             h = self.rise_height
@@ -181,33 +159,49 @@ class CorridorProblemSetup(ProblemSetup[DDTensor]):
 
     @property
     def geodesic_length(self) -> float:
+        """:return: Length of the route's centre line."""
         pts = self.route_polyline
         return sum(math.dist(a, b) for a, b in zip(pts[:-1], pts[1:]))
 
     @property
     def euclidean_distance(self) -> float:
+        """:return: Straight-line distance between the route's ends."""
         pts = self.route_polyline
         return math.dist(pts[0], pts[-1])
 
     @staticmethod
     def _in_box(xy: torch.Tensor, box: tuple[float, float, float, float]) -> torch.Tensor:
+        """Tests points against a box.
+
+        :param xy: Points of shape (n, 2).
+        :param box: (xmin, xmax, ymin, ymax).
+        :return: Mask of shape (n,).
+        """
         xmin, xmax, ymin, ymax = box
         x, y = xy[:, 0], xy[:, 1]
         return (x >= xmin) & (x <= xmax) & (y >= ymin) & (y <= ymax)
 
     def in_target(self, samples: DDTensor) -> torch.Tensor:
+        """Tests samples against A.
+
+        :param samples: Samples.
+        :return: Mask of shape (n,).
+        """
         return self._in_box(samples.data, self.target_box)
 
     def in_shortcut(self, samples: DDTensor) -> torch.Tensor:
-        """Invalid points of `shortcut_box`, the region a path can only be in if it is crossing."""
+        """Tests samples for invalid points of shortcut_box, where only a crossing path can be.
+
+        :param samples: Samples.
+        :return: Mask of shape (n,).
+        """
         return self._in_box(samples.data, self.shortcut_box) & ~self.validity(samples, {}).to(samples.data.device)
 
     def progress(self, samples: DDTensor) -> torch.Tensor:
-        """Fraction of the route traversed, clipped to [0, 1]: 0 at the mouth, 1 at A.
+        """Computes the fraction of the route traversed: x for the corridor, arclength for the hook.
 
-        For the corridor this is the x coordinate, as before. For the hook it is arclength along the
-        route's centre line, since x alone runs forwards and then backwards there and would score a
-        point just outside S_0 the same as one that has come all the way round.
+        :param samples: Samples.
+        :return: Progress in [0, 1], 0 at the mouth of S_0 and 1 at A.
         """
         if self.geometry != "hook":
             return ((samples.data[:, 0] - self.x0) / self.length).clamp(0, 1)
@@ -215,7 +209,11 @@ class CorridorProblemSetup(ProblemSetup[DDTensor]):
         return self.route_progress(samples)
 
     def route_progress(self, samples: DDTensor) -> torch.Tensor:
-        """Normalised arclength of the projection onto the route's centre line."""
+        """Computes the normalised arclength of the projection onto the route's centre line.
+
+        :param samples: Samples.
+        :return: Progress in [0, 1].
+        """
         xy = samples.data
         pts = self.route_polyline
         total = self.geodesic_length
@@ -241,6 +239,12 @@ class CorridorProblemSetup(ProblemSetup[DDTensor]):
         return ((arc - start) / max(total - start, 1e-9)).clamp(0, 1)
 
     def validity(self, samples: DDTensor, kwargs: dict[str, Any]) -> torch.Tensor:
+        """Tests samples against the valid boxes.
+
+        :param samples: Samples.
+        :param kwargs: Unused.
+        :return: Mask of shape (n,).
+        """
         xy = samples.data
         inside = torch.zeros(len(xy), dtype=torch.bool, device=xy.device)
         for box in self.valid_boxes:
@@ -249,17 +253,35 @@ class CorridorProblemSetup(ProblemSetup[DDTensor]):
         return inside.bool()
 
     def is_solved(self, batch: Batch[DDTensor]) -> bool:
+        """Checks whether the batch has at least `solve_count` valid samples in A.
+
+        :param batch: Queried batch.
+        :return: Whether the problem is solved.
+        """
         hits = batch.valids.to(batch.samples.data.device) & self.in_target(batch.samples)
         return hits.sum().item() >= self.solve_count
 
     @property
     def feature_layer(self) -> str:
+        """:return: "input", so the surrogate works on raw coordinates."""
         return "input"
 
     def postprocess_features(self, latents: DDTensor, feats: DDTensor) -> torch.Tensor:
+        """Returns the raw coordinates as features.
+
+        :param latents: Latents.
+        :param feats: Features at the input layer.
+        :return: Features of shape (n, 2).
+        """
         return feats.data
 
     def compute_metrics(self, samples: DDTensor, kwargs: dict) -> dict[str, float]:
+        """Computes target coverage, route progress and shortcut mass of model samples.
+
+        :param samples: Model samples.
+        :param kwargs: Unused.
+        :return: Metrics.
+        """
         valid = self.validity(samples, kwargs).to(samples.data.device)
         prog = self.progress(samples)[valid]
         return {
@@ -267,16 +289,14 @@ class CorridorProblemSetup(ProblemSetup[DDTensor]):
             "max_progress": prog.max().item() if len(prog) > 0 else 0.0,
             "q99_progress": prog.quantile(0.99).item() if len(prog) > 0 else 0.0,
             "frac_between": self._in_box(samples.data, (self.x0, self.x0 + self.length, -self.island_size / 2, self.island_size / 2)).float().mean().item(),
-            # Mass that crossed the forbidden band instead of travelling the valid route. The
-            # invalid part only: the band between S_0 and A contains the corridor itself, and mass
-            # *there* is the method working, not crossing. Without the exclusion this is just
-            # `frac_between` under another name, which is what it was until measured.
+            # Invalid mass in the band only: valid mass there is the corridor itself
             "frac_shortcut": (self._in_box(samples.data, self.shortcut_box) & ~valid).float().mean().item(),
             "detour_ratio": self.geodesic_length / max(self.euclidean_distance, 1e-9),
         }
 
     @property
     def view_extent(self) -> tuple[float, float, float, float]:
+        """:return: (xmin, xmax, ymin, ymax) of the plotting window."""
         s = self.island_size
         xmin = self.x0 - s - 0.5
         xmax = self.x0 + self.length + s + 0.5
@@ -286,6 +306,10 @@ class CorridorProblemSetup(ProblemSetup[DDTensor]):
         return (xmin, xmax, -s / 2 - 0.5, s / 2 + 0.5)
 
     def draw_domain(self, ax):
+        """Draws the valid boxes, and the shortcut band for the hook.
+
+        :param ax: Matplotlib axes.
+        """
         for box in self.valid_boxes:
             xmin, xmax, ymin, ymax = box
             ax.add_patch(Rectangle((xmin, ymin), xmax - xmin, ymax - ymin, fill=False, edgecolor="black", lw=0.8, alpha=0.6))
@@ -302,6 +326,13 @@ class CorridorProblemSetup(ProblemSetup[DDTensor]):
         uncertainty: UncertaintyEstimator[DDTensor],
         batch: Batch[DDTensor],
     ) -> Figure:
+        """Plots the surrogate's uncertainty with the batch, and model samples.
+
+        :param env: Environment of the current model.
+        :param uncertainty: Surrogate.
+        :param batch: Queried batch.
+        :return: The figure.
+        """
         xmin, xmax, ymin, ymax = self.view_extent
 
         x = torch.linspace(xmin, xmax, 200)
@@ -335,15 +366,27 @@ class CorridorProblemSetup(ProblemSetup[DDTensor]):
         return fig
 
     def save_samples(self, samples: DDTensor, kwargs: dict, dir: Path) -> bool:
+        """Saves samples to dir/samples.pt.
+
+        :param samples: Samples.
+        :param kwargs: Unused.
+        :param dir: Output directory.
+        :return: True.
+        """
         torch.save(samples.data.cpu(), dir / "samples.pt")
         return True
 
     def load_samples(self, dir: Path) -> tuple[DDTensor, dict]:
+        """Loads samples from dir/samples.pt.
+
+        :param dir: Input directory.
+        :return: Samples and empty kwargs.
+        """
         return DDTensor(torch.load(dir / "samples.pt")), {}
 
 
 class CorridorBaseModel(BaseModel[DDTensor]):
-    """Flow model pre-trained on uniform samples from the source island $S_0$."""
+    """Flow model pre-trained on uniform samples from the source island S_0."""
 
     output_type = "velocity"
 
@@ -353,8 +396,16 @@ class CorridorBaseModel(BaseModel[DDTensor]):
         ckpt: Optional[Path] = None,
         num_data: int = 2048,
         steps: int = 2500,
-        device: Optional[torch.device]=None,
+        device: Optional[torch.device] = None,
     ):
+        """Loads the model from ckpt, or trains it and caches it there.
+
+        :param source_box: (xmin, xmax, ymin, ymax) of S_0.
+        :param ckpt: Checkpoint cache, or None to always train.
+        :param num_data: Number of training points.
+        :param steps: Training steps.
+        :param device: Device.
+        """
         super().__init__(device)
         device = self.device
 
@@ -372,6 +423,7 @@ class CorridorBaseModel(BaseModel[DDTensor]):
         opt = torch.optim.Adam(self.parameters(), lr=1e-3)
         train_base_model(self, opt, [DDTensor(data)], steps=steps, batch_size=256, pbar=False)
 
+        # Atomic write, so parallel sweep jobs never read a partial checkpoint
         if ckpt is not None:
             ckpt.parent.mkdir(parents=True, exist_ok=True)
             tmp = ckpt.with_name(f"{ckpt.name}.{os.getpid()}.tmp")
@@ -380,10 +432,24 @@ class CorridorBaseModel(BaseModel[DDTensor]):
 
     @property
     def scheduler(self) -> Scheduler[DDTensor]:
+        """:return: The optimal-transport scheduler."""
         return self._scheduler
 
     def sample_p0(self, n: int, **kwargs: Any) -> tuple[DDTensor, dict[str, Any]]:
+        """Samples standard Gaussian noise.
+
+        :param n: Number of samples.
+        :param kwargs: Unused.
+        :return: Noise and empty kwargs.
+        """
         return DDTensor(torch.randn(n, 2, device=self.device)), {}
 
     def forward(self, x: DDTensor, t: torch.Tensor, **kwargs: Any) -> DDTensor:
+        """Predicts the velocity.
+
+        :param x: Current points.
+        :param t: Times.
+        :param kwargs: Unused.
+        :return: Velocities.
+        """
         return DDTensor(self.model(x.data, t))

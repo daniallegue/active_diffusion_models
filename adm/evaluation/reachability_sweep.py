@@ -14,7 +14,7 @@ from ..setups.corridor import CorridorProblemSetup
 from ..uncertainty import uncertainty_estimators
 
 
-# Each arm is a set of overrides applied on top of the command line. `steps` is resolved per domain.
+# Each arm is a set of overrides on top of the command line; "auto" disperse_steps is resolved per domain
 ARMS: dict[str, dict[str, Any]] = {
     "actflow": {"method": "actflow"},
     "abe": {"method": "abe", "abe_disperse_steps": 1, "abe_state_cost": "none"},
@@ -26,8 +26,7 @@ ARMS: dict[str, dict[str, Any]] = {
 }
 
 
-# The ablation of reports/reachability/degenerate_fixes.md. Each arm adds one fix to the arm it is
-# built from, so the step between two adjacent arms is attributable; `+all` is every fix at once.
+# Ablation of reports/reachability/degenerate_fixes.md: each arm adds one fix, `+all` adds every fix
 _HARD, _SOFT, _STEPS = ARMS["abe-hard"], ARMS["abe-soft"], ARMS["abe-steps"]
 _ORACLE = {**_HARD, "abe_state_cost": "oracle"}
 _MASS = {"abe_positive_mass": 0.0}
@@ -49,8 +48,7 @@ ABLATION: dict[str, dict[str, Any]] = {
     "abe-oracle+all": {**_ORACLE, **_MASS, **_SELECT, **_LINEAGE, **_ESS},
 }
 
-# The reference measures Q of abe_corridor §8.1, at the parameters tested there. Every one is spelt
-# out in full, Gaussian included, so a cell never inherits the reference from the command line.
+# Reference measures Q, spelt out in full so a cell never inherits the reference from the command line
 REFERENCES: dict[str, dict[str, Any]] = {
     "gaussian": {"abe_reference": "gaussian"},
     "student": {"abe_reference": "student", "abe_reference_df": 2.0},
@@ -58,13 +56,7 @@ REFERENCES: dict[str, dict[str, Any]] = {
     "poisson": {"abe_reference": "poisson"},
 }
 
-# The scale-up of the islands and the corridor: the best ABE so far, crossed with each reference.
-#
-#   abe+mass@Q       No path cost, single displacement, positives carry no mass in the target (P3,
-#                    which helped in every seed pair). The arm that can reach the disconnected
-#                    islands at all: with no valid route, any path cost can only forbid A.
-#   abe-hard+all@Q   The best path-cost arm of degenerate_fixes.md. On the islands its honest
-#                    outcome is to stop reaching A once the surrogate has learnt the gap.
+# Scale-up: the best cost-free arm (abe+mass) and path-cost arm (abe-hard+all), crossed with each reference
 SCALE: dict[str, dict[str, Any]] = {
     f"{base}@{ref}": {**arm, **q}
     for base, arm in (("abe+mass", {**ARMS["abe"], **_MASS}), ("abe-hard+all", ABLATION["abe-hard+all"]))
@@ -74,7 +66,13 @@ ALL_ARMS = {**ARMS, **ABLATION, **SCALE}
 
 
 def domain_for(args: argparse.Namespace, family: str, length: float | None = None) -> domains.Domain:
-    """The domain a cell will run on, used for its resolution and for reporting its detour ratio."""
+    """Builds the domain a cell runs on, for its resolution and detour ratio.
+
+    :param args: Sweep arguments.
+    :param family: Domain family.
+    :param length: Overrides --corridor_length.
+    :return: The domain.
+    """
     return domains.build(
         family,
         width=args.corridor_width,
@@ -87,10 +85,10 @@ def domain_for(args: argparse.Namespace, family: str, length: float | None = Non
 
 
 def geometry_args(family: str) -> dict[str, Any]:
-    """How a family is expressed to `CorridorProblemSetup`, which knows `corridor` and `hook`.
+    """Translates a family to CorridorProblemSetup arguments; switchback is not supported by the setup.
 
-    `islands` is the corridor with no channel. `switchback` has no setup support yet, so it is
-    rejected here rather than silently run as something else.
+    :param family: Domain family.
+    :return: Argument overrides.
     """
     if family == "islands":
         return {"corridor_geometry": "corridor", "corridor_width": 0.0}
@@ -105,21 +103,32 @@ def geometry_args(family: str) -> dict[str, Any]:
 
 
 def cell_name(family: str, arm: str, seed: int, length: float | None = None) -> str:
-    # The length only enters the name when it is swept, so earlier result directories still resolve
+    """Names a cell; the length only appears when it is swept.
+
+    :param family: Domain family.
+    :param arm: Arm name.
+    :param seed: Seed.
+    :param length: Swept length, or None.
+    :return: The name.
+    """
     where = family if length is None else f"{family}_l{length:g}"
     return f"{where}_{arm}_seed{seed}"
 
 
 def grid(args: argparse.Namespace) -> list[tuple[str, str, int, float | None]]:
+    """Lists the sweep's cells.
+
+    :param args: Sweep arguments.
+    :return: (family, arm, seed, length) of every cell.
+    """
     lengths = getattr(args, "lengths", None) or [None]
     return [(f, a, s, l) for f in args.families for l in lengths for a in args.arms for s in args.seeds]
 
 
 def pretrain(args: argparse.Namespace):
-    """Pre-trains the base model of every seed, so array tasks only ever load it.
+    """Pre-trains the base model of every seed, so array tasks share one copy instead of each training it.
 
-    Without this, the first cells of a seed all train it concurrently. The write is atomic, so that
-    is not unsafe, but each cell may end up running on its own copy rather than the shared one.
+    :param args: Sweep arguments.
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     for seed in args.seeds:
@@ -134,6 +143,14 @@ def pretrain(args: argparse.Namespace):
 
 
 def run_cell(args: argparse.Namespace, family: str, arm: str, seed: int, length: float | None = None):
+    """Runs one cell for the full budget and saves results/<cell>.json.
+
+    :param args: Sweep arguments.
+    :param family: Domain family.
+    :param arm: Arm name in ALL_ARMS.
+    :param seed: Seed.
+    :param length: Swept length, or None.
+    """
     name = cell_name(family, arm, seed, length)
     out = args.dir / "results" / f"{name}.json"
     if out.exists():
@@ -146,15 +163,11 @@ def run_cell(args: argparse.Namespace, family: str, arm: str, seed: int, length:
         overrides["corridor_length"] = length
 
     if overrides["method"] == "actflow" and args.equal_budget:
-        # ActFlow spends samples_per_iter queries a round and ABE abe_query_budget, so the same
-        # num_iters would hand them different budgets
+        # ActFlow spends samples_per_iter queries a round and ABE abe_query_budget
         overrides["num_iters"] = max(1, round(args.num_iters * args.abe_query_budget / args.samples_per_iter))
 
     if overrides.get("abe_disperse_steps") == "auto":
-        # A domain with no wall reports 1, since no resolution helps there. A cost arm still needs
-        # at least 2, because a single displacement has no intermediate state to charge and the
-        # config rejects that combination -- and running the cost on the corridor is the point of
-        # the control, so it must not be skipped.
+        # A wall-free domain reports 1, but a cost arm needs at least 2 intermediate states to charge
         floor = 2 if overrides.get("abe_state_cost", "none") != "none" else 1
         overrides["abe_disperse_steps"] = max(floor, domain.required_steps(args.detect))
 
@@ -167,11 +180,7 @@ def run_cell(args: argparse.Namespace, family: str, arm: str, seed: int, length:
         "seed": seed,
         # S_0 does not depend on the family, so one pre-trained model serves every cell of a seed
         "corridor_base_ckpt": str(args.dir / "base_models" / f"seed{seed}.pt"),
-        # Never stop at the first hit. This sweep is decided on where the *final model's* support
-        # ends up, so a run that halts the moment one query lands in A reports metrics for a model
-        # that has barely trained -- and every arm hits A early here, which collapsed the first
-        # attempt to 2-10 rounds. `samples_to_solve` is still recorded, since the loop notes it
-        # whether or not it stops.
+        # The sweep is judged on the final model, so runs never stop at the first hit
         "stop_when_solved": False,
     })
 
@@ -216,17 +225,26 @@ def run_cell(args: argparse.Namespace, family: str, arm: str, seed: int, length:
 
 
 def load_results(dir: Path) -> list[dict[str, Any]]:
+    """Loads all cell results.
+
+    :param dir: Sweep directory.
+    :return: One dict per cell.
+    """
     return [json.loads(p.read_text()) for p in sorted((dir / "results").glob("*.json"))]
 
 
 def summarise(dir: Path):
-    """Prints the comparison: who solved, how fast, and how much of the model crossed."""
+    """Prints per family and arm who solved, how fast, and how much of the model crossed.
+
+    :param dir: Sweep directory.
+    """
     rows = load_results(dir)
     if not rows:
         print("no results yet")
         return
 
     def med(xs: list[float]) -> float:
+        """:return: Median of xs, nan if empty."""
         xs = sorted(xs)
         n = len(xs)
         return float("nan") if n == 0 else (xs[n // 2] if n % 2 else 0.5 * (xs[n // 2 - 1] + xs[n // 2]))
@@ -268,18 +286,33 @@ def summarise(dir: Path):
 
 
 def path_metric(row: dict[str, Any], key: str) -> float:
-    """Mean over rounds of a per-round path diagnostic, or nan for cells that predate them."""
+    """Averages a per-round path diagnostic over rounds.
+
+    :param row: Cell result.
+    :param key: Diagnostic name.
+    :return: The mean, or nan for cells without it.
+    """
     xs = [r[key] for r in row.get("rounds", []) if key in r]
     return sum(xs) / len(xs) if xs else float("nan")
 
 
 def share(row: dict[str, Any], key: str) -> float:
+    """Computes a count as a share of the positives in A.
+
+    :param row: Cell result.
+    :param key: Count name.
+    :return: The share, or nan without positives.
+    """
     total = row.get("positives_A", 0)
     return row.get(key, float("nan")) / total if total else float("nan")
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    """Builds the sweep's parser, one subcommand per uncertainty estimator.
+
+    :return: The parser.
+    """
+    parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="uncertainty_estimator", required=True)
 
     for u_name, u_cls in uncertainty_estimators.items():
@@ -316,6 +349,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(args: argparse.Namespace):
+    """Pre-trains, runs the selected cells and prints the summary.
+
+    :param args: Sweep arguments.
+    """
     if args.pretrain_only:
         pretrain(args)
         return

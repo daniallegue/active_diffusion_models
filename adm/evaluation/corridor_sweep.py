@@ -1,20 +1,3 @@
-"""Sweep ActFlow over $(w, \\ell)$ corridors and measure the cost of crossing them.
-
-For every (width, length, seed) cell, ActFlow is run on the `corridor` problem setup until a valid
-sample lands in the target island A, or until the budget of `num_iters * samples_per_iter` samples
-runs out. The cost T is the number of exploration samples drawn until then. Afterwards, the cells are
-aggregated into a contour map of T over (l, w) and the log-linear model
-
-    log T = c + a log l + b log w
-
-is fitted to the solved cells. The corridor bound predicts T ~ l / w^3, i.e., a = 1 and b = -3.
-
-Usage:
-    python -m adm.corridor_sweep gp --dir <dir> --widths 0.1 0.2 0.4 --lengths 0.5 1 2 --seeds 0 1 2
-    python -m adm.corridor_sweep gp --dir <dir> ... --grid_index $SLURM_ARRAY_TASK_ID  # one cell
-    python -m adm.corridor_sweep gp --dir <dir> --plot_only
-"""
-
 from typing import Any
 import argparse
 import itertools
@@ -36,14 +19,33 @@ from ..uncertainty import uncertainty_estimators
 
 
 def grid(args: argparse.Namespace) -> list[tuple[float, float, int]]:
+    """Lists the sweep's cells.
+
+    :param args: Sweep arguments.
+    :return: (width, length, seed) of every cell.
+    """
     return list(itertools.product(args.widths, args.lengths, args.seeds))
 
 
 def cell_name(w: float, l: float, seed: int) -> str:
+    """Names a cell.
+
+    :param w: Corridor width.
+    :param l: Corridor length.
+    :param seed: Seed.
+    :return: The name.
+    """
     return f"w{w:g}_l{l:g}_s{seed}"
 
 
 def run_cell(args: argparse.Namespace, w: float, l: float, seed: int):
+    """Runs one cell until a valid sample lands in A or the budget runs out, and saves results/<cell>.json.
+
+    :param args: Sweep arguments.
+    :param w: Corridor width.
+    :param l: Corridor length.
+    :param seed: Seed.
+    """
     out = args.dir / "results" / f"{cell_name(w, l, seed)}.json"
     if out.exists():
         print(f"skipping {out.name}, already done")
@@ -92,11 +94,22 @@ def run_cell(args: argparse.Namespace, w: float, l: float, seed: int):
 
 
 def load_results(dir: Path) -> list[dict[str, Any]]:
+    """Loads all cell results.
+
+    :param dir: Sweep directory.
+    :return: One dict per cell.
+    """
     return [json.loads(p.read_text()) for p in sorted((dir / "results").glob("*.json"))]
 
 
 def fit_power_law(lengths: np.ndarray, widths: np.ndarray, costs: np.ndarray) -> dict[str, float]:
-    """OLS fit of log T = c + a log l + b log w, plus the fit with exponents fixed to (1, -3)."""
+    """Fits log T = c + a log l + b log w by OLS, and the constant alone for the theory's T ~ l / w^3.
+
+    :param lengths: Corridor length per solved run.
+    :param widths: Corridor width per solved run.
+    :param costs: Samples to solve per run.
+    :return: Coefficients, standard errors and R^2 of both fits.
+    """
     y = np.log(costs)
     X = np.stack([np.ones_like(y), np.log(lengths), np.log(widths)], axis=1)
     coef, *_ = np.linalg.lstsq(X, y, rcond=None)
@@ -121,6 +134,10 @@ def fit_power_law(lengths: np.ndarray, widths: np.ndarray, costs: np.ndarray) ->
 
 
 def plot(args: argparse.Namespace):
+    """Plots geometry, cost contour and power-law fit to corridor_cost.png/pdf, and saves fit.json.
+
+    :param args: Sweep arguments.
+    """
     results = load_results(args.dir)
     if len(results) == 0:
         raise RuntimeError(f"no results found in {args.dir / 'results'}")
@@ -128,8 +145,7 @@ def plot(args: argparse.Namespace):
     widths = np.array(sorted({r["width"] for r in results}))
     lengths = np.array(sorted({r["length"] for r in results}))
 
-    # Aggregate seeds: unsolved runs count as +inf (right-censored), so a
-    # cell is only censored when at least half of its seeds did not reach A.
+    # Unsolved runs count as +inf, so a cell's median is censored once half its seeds fail
     median = np.full((len(widths), len(lengths)), np.nan)
     solved_frac = np.zeros_like(median)
     for i, w in enumerate(widths):
@@ -164,7 +180,13 @@ def plot(args: argparse.Namespace):
 
 
 def plot_geometry(ax, widths: np.ndarray, lengths: np.ndarray, args: argparse.Namespace):
-    """Draw Omega_star for the extreme (w, l) cells, stacked vertically."""
+    """Draws the valid region of the extreme (w, l) cells, stacked vertically.
+
+    :param ax: Matplotlib axes.
+    :param widths: Swept widths.
+    :param lengths: Swept lengths.
+    :param args: Sweep arguments.
+    """
     s = args.corridor_island_size
     corners = [(widths.min(), lengths.min()), (widths.max(), lengths.min()), (widths.min(), lengths.max())]
     gap = 0.4
@@ -187,6 +209,17 @@ def plot_geometry(ax, widths: np.ndarray, lengths: np.ndarray, args: argparse.Na
 
 
 def plot_contour(fig, ax, widths, lengths, median, solved_frac, fit, method: str = "actflow"):
+    """Plots the median cost over (l, w) with theory iso-lines and censored cells.
+
+    :param fig: Matplotlib figure.
+    :param ax: Matplotlib axes.
+    :param widths: Swept widths.
+    :param lengths: Swept lengths.
+    :param median: Median cost per cell, inf if censored.
+    :param solved_frac: Fraction of solved seeds per cell.
+    :param fit: Output of fit_power_law, or None.
+    :param method: "actflow" or "abe", for the title.
+    """
     L, W = np.meshgrid(lengths, widths)
     logT = np.ma.masked_invalid(np.log10(median))
 
@@ -223,6 +256,12 @@ def plot_contour(fig, ax, widths, lengths, median, solved_frac, fit, method: str
 
 
 def plot_fit(ax, solved: list[dict[str, Any]], fit):
+    """Plots observed against fitted cost.
+
+    :param ax: Matplotlib axes.
+    :param solved: Solved runs.
+    :param fit: Output of fit_power_law, or None.
+    """
     ax.set_title(r"Fit $\log T = c + a \log \ell + b \log w$", fontsize=10)
     if fit is None:
         ax.text(0.5, 0.5, "not enough solved runs to fit", ha="center", va="center", transform=ax.transAxes)
@@ -254,6 +293,10 @@ def plot_fit(ax, solved: list[dict[str, Any]], fit):
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Builds the sweep's parser, one subcommand per uncertainty estimator.
+
+    :return: The parser.
+    """
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="uncertainty_estimator", required=True)
 

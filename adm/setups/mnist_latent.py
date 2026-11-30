@@ -1,4 +1,4 @@
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 import os
 from argparse import ArgumentParser
 from pathlib import Path
@@ -20,11 +20,18 @@ from adm.utils import Batch
 
 EIGHT_CONNECTED = np.ones((3, 3), dtype=int)
 
+Extent = tuple[float, float, float, float]  # xmin, xmax, ymin, ymax
 
-# -- the geometry phi and the verifier's classifiers ---------------------------------------------
 
 class VAE(nn.Module):
+    """MLP VAE for 28x28 MNIST images."""
+
     def __init__(self, latent_dim: int = 2, hidden: int = 512):
+        """Builds encoder and decoder.
+
+        :param latent_dim: Latent dimension.
+        :param hidden: Hidden width.
+        """
         super().__init__()
         self.enc = nn.Sequential(nn.Linear(784, hidden), nn.ReLU(), nn.Linear(hidden, hidden // 2), nn.ReLU())
         self.mu = nn.Linear(hidden // 2, latent_dim)
@@ -33,13 +40,28 @@ class VAE(nn.Module):
                                  nn.ReLU(), nn.Linear(hidden, 784))
 
     def encode(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encodes images.
+
+        :param x: Images of shape (n, 1, 28, 28).
+        :return: Posterior mean and log variance.
+        """
         h = self.enc(x.flatten(1))
         return self.mu(h), self.logvar(h)
 
     def decode(self, z: torch.Tensor) -> torch.Tensor:
+        """Decodes latents.
+
+        :param z: Latents of shape (n, latent_dim).
+        :return: Images of shape (n, 1, 28, 28) in [0, 1].
+        """
         return torch.sigmoid(self.dec(z)).view(-1, 1, 28, 28)
 
     def loss(self, x: torch.Tensor) -> torch.Tensor:
+        """Computes the negative ELBO.
+
+        :param x: Images of shape (n, 1, 28, 28).
+        :return: Mean loss per image.
+        """
         mu, logvar = self.encode(x)
         z = mu + torch.randn_like(mu) * (0.5 * logvar).exp()
         logits = self.dec(z)
@@ -49,7 +71,10 @@ class VAE(nn.Module):
 
 
 class Classifier(nn.Module):
+    """Small CNN digit classifier."""
+
     def __init__(self):
+        """Builds the network."""
         super().__init__()
         self.net = nn.Sequential(
             nn.Conv2d(1, 32, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
@@ -58,10 +83,21 @@ class Classifier(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Classifies images.
+
+        :param x: Images of shape (n, 1, 28, 28).
+        :return: Logits of shape (n, 10).
+        """
         return self.net(x)
 
 
 def load_mnist(data_dir: Path, train: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """Loads MNIST, downloading it if needed.
+
+    :param data_dir: Dataset directory.
+    :param train: Load the train split instead of the test split.
+    :return: Images in [0, 1] of shape (n, 1, 28, 28), and labels.
+    """
     from torchvision.datasets import MNIST
 
     ds = MNIST(str(data_dir), train=train, download=True)
@@ -69,12 +105,30 @@ def load_mnist(data_dir: Path, train: bool) -> tuple[torch.Tensor, torch.Tensor]
 
 
 @torch.no_grad()
-def batched(fn, x: torch.Tensor, batch_size: int = 4096) -> torch.Tensor:
+def batched(fn: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor, batch_size: int = 4096) -> torch.Tensor:
+    """Applies fn in batches.
+
+    :param fn: Function on a batch.
+    :param x: Inputs.
+    :param batch_size: Batch size.
+    :return: Concatenated outputs.
+    """
     return torch.cat([fn(x[i:i + batch_size]) for i in range(0, len(x), batch_size)])
 
 
-def fit(model: nn.Module, step, n: int, epochs: int, batch_size: int, lr: float, device: torch.device,
-        name: str):
+def fit(model: nn.Module, step: Callable[[torch.Tensor], torch.Tensor], n: int, epochs: int, batch_size: int,
+        lr: float, device: torch.device, name: str):
+    """Trains a model with Adam over shuffled index batches.
+
+    :param model: Model to train in place.
+    :param step: Loss of a batch of data indices.
+    :param n: Dataset size.
+    :param epochs: Number of epochs.
+    :param batch_size: Batch size.
+    :param lr: Learning rate.
+    :param device: Device of the indices.
+    :param name: Name in the progress log.
+    """
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     model.train()
     for epoch in range(epochs):
@@ -91,6 +145,16 @@ def fit(model: nn.Module, step, n: int, epochs: int, batch_size: int, lr: float,
 
 
 def get_vae(cache_dir: Path, x: torch.Tensor, latent_dim: int, epochs: int, seed: int, device: torch.device) -> VAE:
+    """Loads the cached VAE, or trains and caches it.
+
+    :param cache_dir: Cache directory.
+    :param x: Training images.
+    :param latent_dim: Latent dimension.
+    :param epochs: Training epochs.
+    :param seed: Training seed.
+    :param device: Device.
+    :return: The VAE in eval mode.
+    """
     path = cache_dir / f"vae_d{latent_dim}_e{epochs}_s{seed}.pt"
     vae = VAE(latent_dim).to(device)
     if path.exists():
@@ -107,6 +171,17 @@ def get_vae(cache_dir: Path, x: torch.Tensor, latent_dim: int, epochs: int, seed
 
 def get_classifiers(cache_dir: Path, x: torch.Tensor, y: torch.Tensor, n: int, epochs: int, seed: int,
                     device: torch.device) -> list[Classifier]:
+    """Loads the cached classifier ensemble, training and caching missing members.
+
+    :param cache_dir: Cache directory.
+    :param x: Training images.
+    :param y: Training labels.
+    :param n: Ensemble size.
+    :param epochs: Training epochs.
+    :param seed: Training seed.
+    :param device: Device.
+    :return: The classifiers in eval mode.
+    """
     clfs = []
     for k in range(n):
         path = cache_dir / f"clf{k}_e{epochs}_s{seed}.pt"
@@ -123,14 +198,13 @@ def get_classifiers(cache_dir: Path, x: torch.Tensor, y: torch.Tensor, n: int, e
     return clfs
 
 
-# -- the verifier on a grid ----------------------------------------------------------------------
-
-Extent = tuple[float, float, float, float]   # xmin, xmax, ymin, ymax
-
-
 def latent_extent(codes: np.ndarray, pad: float = 0.1) -> Extent:
-    """The box holding all but the outermost 0.1% of the training codes, padded. Beyond it the
-    decoder extrapolates, and a confident classifier there says nothing about digits."""
+    """Computes the padded box holding all but the outermost 0.1% of codes; beyond it the decoder extrapolates.
+
+    :param codes: Latent codes of shape (n, 2).
+    :param pad: Padding as a fraction of the span.
+    :return: (xmin, xmax, ymin, ymax).
+    """
     lo, hi = np.quantile(codes, 0.001, axis=0), np.quantile(codes, 0.999, axis=0)
     span = hi - lo
     lo, hi = lo - pad * span, hi + pad * span
@@ -140,8 +214,16 @@ def latent_extent(codes: np.ndarray, pad: float = 0.1) -> Extent:
 @torch.no_grad()
 def classify_grid(vae: VAE, clfs: list[Classifier], extent: Extent, res: int, cache: Path,
                   device: torch.device) -> tuple[np.ndarray, np.ndarray]:
-    """Per grid cell, the class the ensemble agrees on (-1 where it does not) and the lowest member
-    confidence in that class. Indexed [iy, ix], so imshow with origin="lower" puts y up."""
+    """Classifies decoded grid cells with the ensemble, cached to disk.
+
+    :param vae: VAE whose decoder renders each cell.
+    :param clfs: Classifier ensemble; unused when the cache matches.
+    :param extent: Grid extent.
+    :param res: Cells per side.
+    :param cache: Cache file (.npz).
+    :param device: Device.
+    :return: Agreed class per cell (-1 if members disagree) and the lowest member confidence, indexed [iy, ix].
+    """
     if cache.exists():
         d = np.load(cache)
         if np.allclose(d["extent"], extent):
@@ -154,8 +236,8 @@ def classify_grid(vae: VAE, clfs: list[Classifier], extent: Extent, res: int, ca
     z = torch.stack([X.flatten(), Y.flatten()], dim=1).to(device)
 
     imgs = batched(vae.decode, z)
-    probs = torch.stack([batched(lambda b: F.softmax(clf(b), dim=1), imgs) for clf in clfs])   # K, N, 10
-    votes = probs.argmax(2)                                                                      # K, N
+    probs = torch.stack([batched(lambda b: F.softmax(clf(b), dim=1), imgs) for clf in clfs])  # K, N, 10
+    votes = probs.argmax(2)                                                                     # K, N
     cls = votes[0]
     agreed = (votes == cls).all(0)
     conf = probs.gather(2, cls.view(1, -1, 1).expand(len(clfs), -1, 1)).squeeze(2).min(0).values
@@ -167,6 +249,13 @@ def classify_grid(vae: VAE, clfs: list[Classifier], extent: Extent, res: int, ca
 
 
 def to_cells(z: np.ndarray, extent: Extent, res: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Maps latents to grid cells.
+
+    :param z: Latents of shape (n, 2).
+    :param extent: Grid extent.
+    :param res: Cells per side.
+    :return: Clipped row and column indices, and whether each latent is inside the grid.
+    """
     xmin, xmax, ymin, ymax = extent
     ix = np.round((z[:, 0] - xmin) / (xmax - xmin) * (res - 1)).astype(int)
     iy = np.round((z[:, 1] - ymin) / (ymax - ymin) * (res - 1)).astype(int)
@@ -177,11 +266,19 @@ def to_cells(z: np.ndarray, extent: Extent, res: int) -> tuple[np.ndarray, np.nd
 def label_islands(cls: np.ndarray, conf: np.ndarray, tau: float, extent: Extent, codes: np.ndarray,
                   labels: np.ndarray, seed_classes: list[int], seed_min_share: float = 0.01,
                   min_cells: int = 20, clearance: float = 0.0) -> tuple[np.ndarray, list[dict]]:
-    """The components of Omega* at tau, as a label grid and one row per component.
+    """Labels the 8-connected components of the valid set at confidence tau and describes each.
 
-    S_0 is the union of the components holding at least `seed_min_share` of the seed-class codes,
-    which is where the base model's mass will be. The gap of an island is its Euclidean distance to
-    S_0 in Z. 8-connectivity, so a diagonal pinch counts as connected: errs towards joining islands.
+    :param cls: Agreed class per cell.
+    :param conf: Lowest member confidence per cell.
+    :param tau: Confidence threshold of validity.
+    :param extent: Grid extent.
+    :param codes: Training codes of shape (n, 2).
+    :param labels: Training labels.
+    :param seed_classes: Classes of the pre-training data.
+    :param seed_min_share: Share of seed-class codes that makes a component part of S_0.
+    :param min_cells: Components smaller than this are specks.
+    :param clearance: Erode the valid set by this distance first.
+    :return: Label grid, and one row per component incl. its gap to S_0.
     """
     xmin, xmax, ymin, ymax = extent
     res = cls.shape[0]
@@ -219,6 +316,7 @@ def label_islands(cls: np.ndarray, conf: np.ndarray, tau: float, extent: Extent,
     for r in rows:
         r["seed"] = int(r["seed_code_share"] >= seed_min_share)
 
+    # Gap of an island: its Euclidean distance to S_0 in latent space
     s0 = np.isin(lab, [r["component"] for r in rows if r["seed"]])
     dist = ndimage.distance_transform_edt(~s0, sampling=(dy, dx)) if s0.any() else np.full(lab.shape, np.inf)
     for r in rows:
@@ -227,12 +325,15 @@ def label_islands(cls: np.ndarray, conf: np.ndarray, tau: float, extent: Extent,
     return lab, rows
 
 
-# -- the problem ---------------------------------------------------------------------------------
-
 class MNISTLatentProblemSetup(ProblemSetup[DDTensor]):
     """Islands of confidently classified digits in a 2-d VAE latent; S_0 holds the seed classes."""
 
     def __init__(self, args: dict[str, Any], device: Optional[torch.device] = None):
+        """Loads or trains the VAE, verifier grid and base model from `mnist_*` arguments.
+
+        :param args: Experiment arguments.
+        :param device: Device, or None for CUDA if available.
+        """
         if device is None:
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -242,13 +343,13 @@ class MNISTLatentProblemSetup(ProblemSetup[DDTensor]):
         cache_dir = Path(args.get("mnist_cache_dir", "experiments/mnist_islands"))
         data_dir = Path(args.get("mnist_data_dir", "experiments/mnist"))
         res = args.get("mnist_grid_res", 400)
-        vae_epochs, n_clf, clf_epochs = args.get("mnist_vae_epochs", 30), args.get("mnist_n_classifiers", 3), \
-            args.get("mnist_clf_epochs", 3)
+        vae_epochs = args.get("mnist_vae_epochs", 30)
+        n_clf = args.get("mnist_n_classifiers", 3)
+        clf_epochs = args.get("mnist_clf_epochs", 3)
         asset_seed = args.get("mnist_asset_seed", 0)
         cache_dir.mkdir(parents=True, exist_ok=True)
 
-        # The geometry and the verifier are fixed assets, shared by every run: they are trained once
-        # (by the check or the pretrain step) and loaded here, always on the CPU-sized MLPs
+        # The VAE and verifier are fixed assets shared by every run, trained once and cached
         x, y = load_mnist(data_dir, train=True)
         self.vae = get_vae(cache_dir, x.to(device), 2, vae_epochs, asset_seed, device)
         self.vae.requires_grad_(False)
@@ -278,8 +379,7 @@ class MNISTLatentProblemSetup(ProblemSetup[DDTensor]):
             self._majority[r["component"]] = r["majority"]
         self._lab = torch.from_numpy(self.lab).long()
 
-        # The base model sees only the seed codes that lie in S_0, so its support is S_0 and nothing
-        # it samples at the start is already an island
+        # The base model sees only seed codes inside S_0, so nothing it samples at the start is an island
         comp = self.component_of(torch.from_numpy(codes))
         in_s0 = self._is_seed[comp].numpy() & np.isin(labels, self.seed_classes)
         self.seed_codes = torch.from_numpy(codes[in_s0])
@@ -295,6 +395,10 @@ class MNISTLatentProblemSetup(ProblemSetup[DDTensor]):
 
     @classmethod
     def add_args(cls, parser: ArgumentParser):
+        """Adds the `mnist_*` arguments.
+
+        :param parser: Parser to extend.
+        """
         parser.add_argument("--mnist_tau", type=float, default=0.99, help="ensemble confidence the verifier needs")
         parser.add_argument("--mnist_seed_classes", type=int, nargs="+", default=[1, 7])
         parser.add_argument("--mnist_cache_dir", type=str, default="experiments/mnist_islands")
@@ -310,29 +414,46 @@ class MNISTLatentProblemSetup(ProblemSetup[DDTensor]):
 
     @property
     def base_model(self) -> BaseModel[DDTensor]:
+        """:return: Flow model pre-trained on the seed codes in S_0."""
         return self._base_model
 
     @property
     def islands(self) -> list[dict]:
+        """:return: Components outside S_0 that are not specks."""
         return [r for r in self.components if not r["seed"] and not r["speck"]]
 
     def component_of(self, z: torch.Tensor) -> torch.Tensor:
-        """The component of Omega* each latent lies in, 0 where the verifier rejects it."""
+        """Looks up the component of each latent.
+
+        :param z: Latents of shape (n, 2).
+        :return: Component ids, 0 where the verifier rejects.
+        """
         iy, ix, inside = to_cells(z.detach().cpu().numpy(), self.extent, self.res)
         comp = self._lab[torch.from_numpy(iy), torch.from_numpy(ix)]
         return torch.where(torch.from_numpy(inside), comp, torch.zeros_like(comp))
 
     def validity(self, samples: DDTensor, kwargs: dict[str, Any]) -> torch.Tensor:
+        """Tests samples for lying in any component.
+
+        :param samples: Samples.
+        :param kwargs: Unused.
+        :return: Mask of shape (n,).
+        """
         return (self.component_of(samples.data) > 0).to(samples.data.device)
 
     def in_target(self, samples: DDTensor) -> torch.Tensor:
+        """Tests samples for lying on an island outside S_0.
+
+        :param samples: Samples.
+        :return: Mask of shape (n,).
+        """
         return self._is_island[self.component_of(samples.data)].to(samples.data.device)
 
     def is_solved(self, batch: Batch[DDTensor]) -> bool:
-        """Records the round's queries, and counts as solved once any island outside S_0 is hit.
+        """Records the round's queries for the trace; solved once any island outside S_0 is hit.
 
-        Both loops call this exactly once per round on the queried batch, which makes it the one
-        place the query trace can be kept without touching either loop.
+        :param batch: Queried batch, passed once per round by both loops.
+        :return: Whether any island has been hit.
         """
         comp = self.component_of(batch.samples.data)
         valid = batch.valids.cpu().bool()
@@ -345,7 +466,10 @@ class MNISTLatentProblemSetup(ProblemSetup[DDTensor]):
         return len(self._first_hit) > 0
 
     def hit_summary(self) -> dict[str, Any]:
-        """Per island: its class, its gap to S_0 and the queries to its first hit (None if never)."""
+        """Summarises which islands were hit and after how many queries.
+
+        :return: Per island its class, gap, area and first hit (None if never), plus totals.
+        """
         islands = [{"component": r["component"], "class": r["majority"], "gap": r["gap"], "area": r["area"],
                     "data_share": r["data_share"], "first_hit": self._first_hit.get(r["component"])}
                    for r in self.islands]
@@ -355,16 +479,33 @@ class MNISTLatentProblemSetup(ProblemSetup[DDTensor]):
                 "num_islands": len(islands), "classes_hit": hit_classes, "num_new_classes": len(new)}
 
     def save_trace(self, path: Path):
+        """Saves the per-round query trace.
+
+        :param path: Output file.
+        """
         torch.save(self._trace, path)
 
     @property
     def feature_layer(self) -> str:
+        """:return: "input", so the surrogate works on raw latents."""
         return "input"
 
     def postprocess_features(self, latents: DDTensor, feats: DDTensor) -> torch.Tensor:
+        """Returns the raw latents as features.
+
+        :param latents: Latents.
+        :param feats: Features at the input layer.
+        :return: Features of shape (n, 2).
+        """
         return feats.data
 
     def compute_metrics(self, samples: DDTensor, kwargs: dict) -> dict[str, float]:
+        """Computes validity, island coverage and per-class island mass of model samples.
+
+        :param samples: Model samples.
+        :param kwargs: Unused.
+        :return: Metrics.
+        """
         comp = self.component_of(samples.data)
         on_island = self._is_island[comp]
         metrics = {
@@ -379,7 +520,10 @@ class MNISTLatentProblemSetup(ProblemSetup[DDTensor]):
         return metrics
 
     def draw_islands(self, ax):
-        """S_0 in blue, the islands in orange, the rejected set pale, as in the check's figures."""
+        """Draws S_0 in blue, the islands in orange and the rejected set pale.
+
+        :param ax: Matplotlib axes.
+        """
         from matplotlib.colors import to_rgb
 
         rgb = np.empty(self.lab.shape + (3,))
@@ -395,6 +539,13 @@ class MNISTLatentProblemSetup(ProblemSetup[DDTensor]):
         uncertainty: UncertaintyEstimator[DDTensor],
         batch: Batch[DDTensor],
     ) -> Figure:
+        """Plots model samples and the batch over the island map.
+
+        :param env: Environment of the current model.
+        :param uncertainty: Unused.
+        :param batch: Queried batch.
+        :return: The figure.
+        """
         fig, ax = plt.subplots(figsize=(5, 4.5), constrained_layout=True)
         self.draw_islands(ax)
         many = env.sample(2048, pbar=False).sample.data.cpu()
@@ -407,15 +558,27 @@ class MNISTLatentProblemSetup(ProblemSetup[DDTensor]):
         return fig
 
     def save_samples(self, samples: DDTensor, kwargs: dict, dir: Path) -> bool:
+        """Saves samples to dir/samples.pt.
+
+        :param samples: Samples.
+        :param kwargs: Unused.
+        :param dir: Output directory.
+        :return: True.
+        """
         torch.save(samples.data.cpu(), dir / "samples.pt")
         return True
 
     def load_samples(self, dir: Path) -> tuple[DDTensor, dict]:
+        """Loads samples from dir/samples.pt.
+
+        :param dir: Input directory.
+        :return: Samples and empty kwargs.
+        """
         return DDTensor(torch.load(dir / "samples.pt")), {}
 
 
 class MNISTLatentBaseModel(BaseModel[DDTensor]):
-    """Flow model pre-trained on the seed-class latent codes that lie in $S_0$."""
+    """Flow model pre-trained on the seed-class latent codes that lie in S_0."""
 
     output_type = "velocity"
 
@@ -426,6 +589,13 @@ class MNISTLatentBaseModel(BaseModel[DDTensor]):
         steps: int = 5000,
         device: Optional[torch.device] = None,
     ):
+        """Loads the model from ckpt, or trains it on codes and caches it there.
+
+        :param codes: Training latents of shape (n, 2).
+        :param ckpt: Checkpoint cache, or None to always train.
+        :param steps: Training steps.
+        :param device: Device.
+        """
         super().__init__(device)
         device = self.device
 
@@ -439,6 +609,7 @@ class MNISTLatentBaseModel(BaseModel[DDTensor]):
         opt = torch.optim.Adam(self.parameters(), lr=1e-3)
         train_base_model(self, opt, [DDTensor(codes.float())], steps=steps, batch_size=256, pbar=False)
 
+        # Atomic write, so parallel sweep jobs never read a partial checkpoint
         if ckpt is not None:
             ckpt.parent.mkdir(parents=True, exist_ok=True)
             tmp = ckpt.with_name(f"{ckpt.name}.{os.getpid()}.tmp")
@@ -447,10 +618,24 @@ class MNISTLatentBaseModel(BaseModel[DDTensor]):
 
     @property
     def scheduler(self) -> Scheduler[DDTensor]:
+        """:return: The optimal-transport scheduler."""
         return self._scheduler
 
     def sample_p0(self, n: int, **kwargs: Any) -> tuple[DDTensor, dict[str, Any]]:
+        """Samples standard Gaussian noise.
+
+        :param n: Number of samples.
+        :param kwargs: Unused.
+        :return: Noise and empty kwargs.
+        """
         return DDTensor(torch.randn(n, 2, device=self.device)), {}
 
     def forward(self, x: DDTensor, t: torch.Tensor, **kwargs: Any) -> DDTensor:
+        """Predicts the velocity.
+
+        :param x: Current points.
+        :param t: Times.
+        :param kwargs: Unused.
+        :return: Velocities.
+        """
         return DDTensor(self.model(x.data, t))

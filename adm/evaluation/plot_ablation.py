@@ -1,16 +1,3 @@
-"""Per-round figure of the degenerate-bridge ablation (reports/reachability/degenerate_fixes.md).
-
-Three panels on one round axis, each the mean over seeds of a per-round diagnostic that
-`ABELoop` records in a cell's `rounds`:
-
-    mu_cross_A    mu* mass on endpoints in A reached by crossing the band (what a path cost targets)
-    band_known    share of the band the surrogate's hard rule already calls invalid
-    A dirty       cumulative share of positives in A with a crossing anywhere in their ancestry
-
-Usage:
-    python -m adm.evaluation.plot_ablation --dir <sweep dir> --out reports/reachability/figures
-"""
-
 import argparse
 import json
 from pathlib import Path
@@ -28,6 +15,13 @@ INK, MUTED, GRID, SURFACE = "#0b0b0b", "#52514e", "#e4e3df", "#fcfcfb"
 
 
 def series(cells: list[dict], key: str, cumulative_share: bool = False) -> list[float]:
+    """Averages a per-round diagnostic over seeds, ignoring nans.
+
+    :param cells: Cell results of one arm.
+    :param key: Diagnostic name in each round.
+    :param cumulative_share: Plot the cumulative share of dirty positives in A instead.
+    :return: Mean per round, truncated to the shortest seed.
+    """
     per_seed = []
     for c in cells:
         rounds = c["rounds"]
@@ -51,6 +45,10 @@ def series(cells: list[dict], key: str, cumulative_share: bool = False) -> list[
 
 
 def main(args: argparse.Namespace):
+    """Plots mu_cross_A, band_known and the dirty share per round to degenerate_rounds.png.
+
+    :param args: Script arguments.
+    """
     rows = [json.loads(p.read_text()) for p in sorted((args.dir / "results").glob("hook_*.json"))]
     panels = [
         ("mu_cross_A", False, "μ* mass in A reached by crossing"),
@@ -85,7 +83,7 @@ def main(args: argparse.Namespace):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(description="Per-round figure of the degenerate-bridge ablation")
     parser.add_argument("--dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=Path("reports/reachability/figures"))
     main(parser.parse_args())

@@ -195,8 +195,7 @@ class UncertaintyEstimator(Reward[D]):
         kwargs : list[dict[str, Any]]
             Keyword arguments used to obtain the latents.
         standardize : bool, default: True
-            Whether to standardize the labels to zero mean and unit variance. With imbalanced binary
-            labels, this makes the minority class weigh much more than the majority class.
+            Whether to standardize the labels to zero mean and unit variance.
         """
         with torch.no_grad():
             feats = [self._get_feats(x, **kw) for x, kw in zip(latents, kwargs)]

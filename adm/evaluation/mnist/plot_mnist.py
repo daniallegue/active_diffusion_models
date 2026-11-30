@@ -42,6 +42,11 @@ SNAPSHOTS = [0, 320, 960, 1600, 3200]
 
 
 def load(dir: Path) -> list[dict]:
+    """Loads every cell's result with its query trace.
+
+    :param dir: Sweep directory.
+    :return: One dict per cell.
+    """
     rows = [json.loads(p.read_text()) for p in sorted((dir / "results").glob("*.json"))]
     for r in rows:
         r["trace"] = torch.load(dir / "runs" / f"{r['arm']}_seed{r['seed']}" / "trace.pt")
@@ -49,7 +54,13 @@ def load(dir: Path) -> list[dict]:
 
 
 def coverage(row: dict, island_class: dict[int, int], new: set[int]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Cumulative islands hit and new classes found after each round, against queries."""
+    """Counts the cumulative islands hit and new classes found after each round.
+
+    :param row: Cell result with its trace.
+    :param island_class: Majority class of each island component.
+    :param new: Classes outside the seed classes.
+    :return: Queries, islands hit and new classes, one entry per round plus the start.
+    """
     seen: set[int] = set()
     queries, islands, classes = [0], [0], [0]
     for t in row["trace"]:
@@ -61,6 +72,10 @@ def coverage(row: dict, island_class: dict[int, int], new: set[int]) -> tuple[np
 
 
 def style(ax):
+    """Applies the shared axes style.
+
+    :param ax: Matplotlib axes.
+    """
     ax.set_facecolor(SURFACE)
     ax.grid(axis="y", color=GRID, lw=0.8)
     ax.set_axisbelow(True)
@@ -72,6 +87,13 @@ def style(ax):
 
 
 def plot_coverage(rows, island_class, new, path):
+    """Plots islands hit and new classes against queries, median and IQR over seeds, per panel.
+
+    :param rows: All results.
+    :param island_class: Majority class of each island component.
+    :param new: Classes outside the seed classes.
+    :param path: Output file.
+    """
     budget = max(r["budget"] for r in rows)
     grid = np.linspace(0, budget, 101)
     fig, axes = plt.subplots(2, 2, figsize=(11, 6.4), constrained_layout=True, facecolor=SURFACE, sharex=True)
@@ -115,6 +137,12 @@ def plot_coverage(rows, island_class, new, path):
 
 
 def island_hits(rows, islands) -> list[dict]:
+    """Tabulates per arm and island the seeds that hit it and the median queries to the first hit.
+
+    :param rows: All results.
+    :param islands: Island rows of the problem.
+    :return: One row per (arm, island); the median is None unless most seeds hit.
+    """
     out = []
     for arm in [a for a in ARMS if any(r["arm"] == a for r in rows)]:
         cells = [r for r in rows if r["arm"] == arm]
@@ -131,6 +159,12 @@ def island_hits(rows, islands) -> list[dict]:
 
 
 def plot_gap_hit(rows, table, path):
+    """Plots queries to the first hit against each island's gap to S_0.
+
+    :param rows: All results.
+    :param table: Output of island_hits.
+    :param path: Output file.
+    """
     budget = max(r["budget"] for r in rows)
     never = budget * 1.6
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.4), constrained_layout=True, facecolor=SURFACE, sharey=True)
@@ -167,7 +201,13 @@ def plot_gap_hit(rows, table, path):
 
 
 def snapshot(dir: Path, row: dict, q: int) -> torch.Tensor:
-    """The model's samples after `q` queries: the eval taken at that round, or the final samples."""
+    """Loads the model's samples after q queries, from that round's eval or the final samples.
+
+    :param dir: Sweep directory.
+    :param row: Cell result.
+    :param q: Number of queries.
+    :return: Samples of shape (n, 2).
+    """
     run = dir / "runs" / f"{row['arm']}_seed{row['seed']}"
     if q >= row["budget"]:
         return torch.load(run / "final_samples.pt")
@@ -179,6 +219,11 @@ S0_FILL, ISLAND_FILL = "#9ec5f4", "#f5b494"
 
 
 def island_map(problem: MNISTLatentProblemSetup) -> np.ndarray:
+    """Renders S_0, the islands and the rejected set as an RGB grid.
+
+    :param problem: The MNIST latent problem.
+    :return: RGB image indexed [iy, ix].
+    """
     rgb = np.empty(problem.lab.shape + (3,))
     rgb[:] = to_rgb("#ecebe7")
     rgb[np.isin(problem.lab, [r["component"] for r in problem.components if r["seed"]])] = to_rgb(S0_FILL)
@@ -187,7 +232,14 @@ def island_map(problem: MNISTLatentProblemSetup) -> np.ndarray:
 
 
 def plot_process(dir, rows, problem, seed, out: Path):
-    """One figure per arm: its model samples and the queries since the previous snapshot."""
+    """Plots per arm the model samples and the latest queries at every snapshot.
+
+    :param dir: Sweep directory.
+    :param rows: All results.
+    :param problem: The MNIST latent problem.
+    :param seed: Seed to show.
+    :param out: Output directory.
+    """
     island_ids = {r["component"] for r in problem.islands}
     background = island_map(problem)
     legend = [Patch(color=S0_FILL, label="S₀"), Patch(color=ISLAND_FILL, label="Island"),
@@ -231,6 +283,15 @@ def plot_process(dir, rows, problem, seed, out: Path):
 
 @torch.no_grad()
 def plot_digits(dir, rows, problem, seed, path, n: int = 12):
+    """Plots random decoded model samples per arm and snapshot.
+
+    :param dir: Sweep directory.
+    :param rows: All results.
+    :param problem: The MNIST latent problem.
+    :param seed: Seed to show.
+    :param path: Output file.
+    :param n: Samples per panel.
+    """
     arms = [a for a in PROCESS_ARMS if any(r["arm"] == a and r["seed"] == seed for r in rows)]
     fig, axes = plt.subplots(len(arms), len(SNAPSHOTS), figsize=(2.6 * len(SNAPSHOTS), 1.3 * len(arms) + 0.3),
                              constrained_layout=True, facecolor=SURFACE, squeeze=False)
@@ -260,6 +321,7 @@ def plot_digits(dir, rows, problem, seed, path, n: int = 12):
 
 
 def main():
+    """Writes every MNIST islands figure and the per-island table."""
     parser = argparse.ArgumentParser(description="Figures of the MNIST islands sweep")
     parser.add_argument("--dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=Path("reports/mnist_islands/figures"))

@@ -24,9 +24,12 @@ BLUES = LinearSegmentedColormap.from_list(
     "blues", ["#cde2fb", "#9ec5f4", "#6da7ec", "#3987e5", "#256abf", "#184f95", "#0d366b"])
 
 
-# -- figures -------------------------------------------------------------------------------------
-
 def style(ax, extent):
+    """Applies the shared axes style and limits.
+
+    :param ax: Matplotlib axes.
+    :param extent: (xmin, xmax, ymin, ymax).
+    """
     ax.set_facecolor(SURFACE)
     ax.set_xlim(extent[0], extent[1])
     ax.set_ylim(extent[2], extent[3])
@@ -38,14 +41,29 @@ def style(ax, extent):
 
 
 def label_point(mask: np.ndarray) -> tuple[int, int]:
-    """The cell deepest inside the component, so the label sits on it however it is shaped."""
-    # Padded so the grid border counts as the edge of a component that runs off it
+    """Finds the cell deepest inside a component, where its label goes.
+
+    :param mask: Component mask on the grid.
+    :return: (iy, ix) of the cell.
+    """
+    # Padded so the grid border counts as the component's edge
     d = ndimage.distance_transform_edt(np.pad(mask, 1))[1:-1, 1:-1]
     iy, ix = np.unravel_index(d.argmax(), d.shape)
     return iy, ix
 
 
 def plot_islands(args, lab, rows, cls, conf, tau, extent, path):
+    """Plots the labelled components next to the ensemble confidence.
+
+    :param args: Script arguments.
+    :param lab: Component label grid.
+    :param rows: Component rows of label_islands.
+    :param cls: Agreed class per cell.
+    :param conf: Lowest member confidence per cell.
+    :param tau: Confidence threshold.
+    :param extent: Grid extent.
+    :param path: Output file.
+    """
     fills = {"seed": to_rgb(SEED_FILL), "island": to_rgb(ISLAND_FILL), "speck": to_rgb(SPECK_FILL)}
     rgb = np.empty(lab.shape + (3,))
     rgb[:] = to_rgb(INVALID_FILL)
@@ -97,7 +115,15 @@ def plot_islands(args, lab, rows, cls, conf, tau, extent, path):
 
 
 def plot_island_map(args, lab, rows, tau, extent, path):
-    """The component map alone, for presenting: digit labels only, S_0 and islands in the legend."""
+    """Plots the component map alone for presenting, with digit labels only.
+
+    :param args: Script arguments.
+    :param lab: Component label grid.
+    :param rows: Component rows of label_islands.
+    :param tau: Confidence threshold.
+    :param extent: Grid extent.
+    :param path: Output file.
+    """
     rgb = np.empty(lab.shape + (3,))
     rgb[:] = to_rgb(INVALID_FILL)
     for r in rows:
@@ -130,6 +156,14 @@ def plot_island_map(args, lab, rows, tau, extent, path):
 
 @torch.no_grad()
 def plot_manifold(vae: VAE, extent, device, path, n: int = 24):
+    """Plots decoded images on an n x n latent grid.
+
+    :param vae: VAE.
+    :param extent: Grid extent.
+    :param device: Device.
+    :param path: Output file.
+    :param n: Images per side.
+    """
     xmin, xmax, ymin, ymax = extent
     xs, ys = torch.linspace(xmin, xmax, n), torch.linspace(ymax, ymin, n)
     Y, X = torch.meshgrid(ys, xs, indexing="ij")
@@ -145,9 +179,11 @@ def plot_manifold(vae: VAE, extent, device, path, n: int = 24):
     print(f"wrote {path}")
 
 
-# -- main ----------------------------------------------------------------------------------------
-
 def build_parser() -> argparse.ArgumentParser:
+    """Builds the script's parser.
+
+    :return: The parser.
+    """
     parser = argparse.ArgumentParser(description="Measure the islands of Omega* in a 2-d VAE latent of MNIST")
     parser.add_argument("--data_dir", type=Path, default=Path("experiments/mnist"))
     parser.add_argument("--cache_dir", type=Path, default=Path("experiments/mnist_islands"))
@@ -171,6 +207,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(args: argparse.Namespace):
+    """Trains or loads the assets, labels the islands per tau, and writes figures and components.csv.
+
+    :param args: Script arguments.
+    """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     args.cache_dir.mkdir(parents=True, exist_ok=True)
     args.out.mkdir(parents=True, exist_ok=True)

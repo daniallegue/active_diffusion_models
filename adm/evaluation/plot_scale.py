@@ -1,28 +1,3 @@
-"""Figures of the islands/corridor scale-up (jobs/islands_scale.sh): every metric against the gap.
-
-One figure per question, each a grid of families (rows) by metrics (columns), with the median over
-seeds as a line and the interquartile range as a band:
-
-    scale_references.png  ActFlow against ABE without a path cost, under each reference measure Q.
-                     Does a heavy tail keep ABE ahead as the gap grows?
-    scale_path_cost.png   ABE with and without the best path cost, under Gaussian and Levy Q. On the
-                     islands no valid route exists, so the cost should cost A; on the corridor it
-                     should only cost queries.
-
-The metrics are the share of seeds that reached A, the queries to the first hit (over the seeds that
-did), the final model's mass in A, and its mass in the forbidden band between S_0 and A. Every cell
-is also written to `scale_summary.csv`, the table view of the same numbers.
-
-`scale_paired.csv` holds the comparisons the conclusions rest on. Arms of one seed share a base
-model, so they are compared seed by seed rather than as two independent samples: for each family
-and gap, the wins of one arm over another, the median paired difference, and a two-sided Wilcoxon
-signed-rank p-value. An unsolved run counts as one query past the budget, which is conservative for
-whichever arm failed.
-
-Usage:
-    python -m adm.evaluation.plot_scale --dir <sweep dir> --out reports/reachability/figures
-"""
-
 import argparse
 import csv
 import json
@@ -36,12 +11,12 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
-# Categorical slots 1-5 of the reference palette, in fixed order. Slots 3-5 fall below 3:1 on the
-# surface, so every series also has its own marker and the table is written alongside.
+# Palette slots 1-5; slots 3-5 are low-contrast, so every series also gets its own marker
 SLOTS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4"]
 MARKERS = ["o", "s", "^", "D", "v"]
 INK, MUTED, GRID, SURFACE = "#0b0b0b", "#52514e", "#e4e3df", "#fcfcfb"
 
+# One figure per question: references (does a heavy tail keep ABE ahead?) and path cost
 FIGURES = {
     "references": {
         "actflow": "ActFlow",
@@ -70,6 +45,11 @@ FAMILIES = {"islands": "disconnected islands", "corridor": "islands joined by a 
 
 
 def quartiles(xs: list[float]) -> tuple[float, float, float]:
+    """Computes the quartiles.
+
+    :param xs: Values.
+    :return: (q1, median, q3), nan if empty.
+    """
     if not xs:
         return float("nan"), float("nan"), float("nan")
     q1, q2, q3 = np.percentile(xs, [25, 50, 75])
@@ -77,6 +57,11 @@ def quartiles(xs: list[float]) -> tuple[float, float, float]:
 
 
 def cell_stats(cells: list[dict]) -> dict[str, tuple[float, float, float]]:
+    """Summarises the seeds of one (family, gap, arm).
+
+    :param cells: Cell results.
+    :return: Quartiles per metric of METRICS; queries are over solved seeds only.
+    """
     solved = [c for c in cells if c["solved"]]
     share = len(solved) / len(cells)
     return {
@@ -88,6 +73,11 @@ def cell_stats(cells: list[dict]) -> dict[str, tuple[float, float, float]]:
 
 
 def write_table(rows: list[dict], path: Path):
+    """Writes the per-cell summary CSV.
+
+    :param rows: All results.
+    :param path: Output file.
+    """
     keys = sorted({(r["family"], r["length"], r["arm"]) for r in rows})
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
@@ -114,13 +104,23 @@ PAIRS = [
 
 
 def paired_values(cells: list[dict], key: str) -> dict[tuple[float, int], float]:
-    """Values keyed by (gap, seed), the unit two arms are paired on."""
+    """Keys a metric by (gap, seed), the unit two arms are paired on; unsolved runs cost budget + 1.
+
+    :param cells: Results of one arm.
+    :param key: Metric name.
+    :return: Values per (gap, seed).
+    """
     if key == "samples_to_solve":
         return {(c["length"], c["seed"]): c["samples_to_solve"] if c["solved"] else c["budget"] + 1 for c in cells}
     return {(c["length"], c["seed"]): c[key] for c in cells}
 
 
 def write_paired(rows: list[dict], path: Path):
+    """Writes seed-paired wins, median differences and Wilcoxon p-values of each PAIRS comparison.
+
+    :param rows: All results.
+    :param path: Output file.
+    """
     from scipy.stats import wilcoxon
 
     with open(path, "w", newline="") as f:
@@ -128,8 +128,7 @@ def write_paired(rows: list[dict], path: Path):
         w.writerow(["family", "gap", "arm", "baseline", "metric", "n", "arm_better", "median_diff", "p_wilcoxon"])
         for family in FAMILIES:
             lengths = sorted({r["length"] for r in rows if r["family"] == family})
-            # Each gap on its own, then every gap pooled: with 5 seeds a single gap cannot reach a
-            # two-sided Wilcoxon p below 0.0625, so the pooled row is the one that can be conclusive
+            # Each gap, then all pooled: with 5 seeds a single gap cannot reach p < 0.0625
             for gaps in [[g] for g in lengths] + [lengths]:
                 sub = [r for r in rows if r["family"] == family and r["length"] in gaps]
                 for arm, base in PAIRS:
@@ -149,6 +148,12 @@ def write_paired(rows: list[dict], path: Path):
 
 
 def plot(rows: list[dict], arms: dict[str, str], path: Path):
+    """Plots families by metrics against the gap, median line and interquartile band.
+
+    :param rows: All results.
+    :param arms: Arm names and labels to plot.
+    :param path: Output file.
+    """
     families = [f for f in FAMILIES if any(r["family"] == f for r in rows)]
     plt.rcParams.update({"font.size": 9, "axes.edgecolor": MUTED, "axes.labelcolor": INK,
                          "xtick.color": MUTED, "ytick.color": MUTED})
@@ -201,6 +206,10 @@ def plot(rows: list[dict], arms: dict[str, str], path: Path):
 
 
 def main(args: argparse.Namespace):
+    """Writes the summary and paired tables, and one figure per FIGURES entry.
+
+    :param args: Script arguments.
+    """
     rows = [json.loads(p.read_text()) for p in sorted((args.dir / "results").glob("*.json"))]
     rows = [r for r in rows if r["family"] in FAMILIES and r.get("length") is not None]
     if not rows:
@@ -214,7 +223,7 @@ def main(args: argparse.Namespace):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(description="Figures of the islands/corridor scale-up against the gap")
     parser.add_argument("--dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=Path("reports/reachability/figures"))
     main(parser.parse_args())

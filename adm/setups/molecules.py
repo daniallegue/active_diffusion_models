@@ -134,10 +134,14 @@ class MoleculeProblemSetup(ProblemSetup[DDGraph]):
         scale: float,
         noise: Callable[[int, int], torch.Tensor],
     ) -> DDGraph:
-        """Disperses molecules by noising them partially and regenerating them with the model, since
-        a displacement has no meaning on a graph. Each molecule draws its own noise-to-signal ratio
-        |noise| from ABE's reference law with the given scale, such that heavy-tailed references
-        occasionally regenerate a molecule from deep noise. The number of atoms is kept."""
+        """Disperses molecules by partial noising, to a reference-drawn noise-to-signal ratio, and regeneration.
+
+        :param env: Environment of the current model.
+        :param latents: Molecules to perturb; their number of atoms is kept.
+        :param scale: Unused; carried by noise.
+        :param noise: ABE's reference sampler, whose |draw| is each molecule's noise-to-signal ratio.
+        :return: Regenerated molecules.
+        """
         ratio = noise(len(latents), 1).abs().squeeze(1).to(latents.device)
         t = self._noise_time(ratio)
 
@@ -146,8 +150,11 @@ class MoleculeProblemSetup(ProblemSetup[DDGraph]):
         return self._postprocess_graph(DDGraph.collate(regenerated))
 
     def _noise_time(self, ratio: torch.Tensor) -> torch.Tensor:
-        """Time t at which the positions have noise-to-signal ratio beta_t / alpha_t = `ratio`, under
-        the cosine schedule alpha_t = sin^2(pi / 2 t^nu) of the positions."""
+        """Inverts the positions' cosine schedule alpha_t = sin^2(pi / 2 t^nu) for a noise-to-signal ratio.
+
+        :param ratio: Target beta_t / alpha_t per molecule.
+        :return: Times t, clamped to [2e-2, 1 - 1e-3].
+        """
         nu = self.base_model.scheduler.schedulers["x_t"].nu
         alpha = 1 / (1 + ratio)
         t = (2 / math.pi * torch.asin(alpha.sqrt())) ** (1 / nu)
@@ -156,9 +163,13 @@ class MoleculeProblemSetup(ProblemSetup[DDGraph]):
         return t.clamp(2e-2, 1 - 1e-3)
 
     def _regenerate(self, env: Environment[DDGraph], x1: DDGraph, t: torch.Tensor) -> DDGraph:
-        """Noises each molecule of x1 to its own time t and integrates the dynamics of `env` back to
-        t = 1. All molecules share the time grid of `env`, and each one only moves once the grid has
-        passed its t."""
+        """Noises each molecule to its own time t and integrates the dynamics of env back to t = 1.
+
+        :param env: Environment of the current model.
+        :param x1: Clean molecules.
+        :param t: Noise time per molecule; a molecule only moves once the shared grid passes its t.
+        :return: Regenerated molecules on x1's graph layout.
+        """
         scheduler = self.base_model.scheduler
         x = scheduler.alpha(x1, t) * x1 + scheduler.beta(x1, t) * x1.randn_like()
 
@@ -185,20 +196,29 @@ class MoleculeProblemSetup(ProblemSetup[DDGraph]):
 
     @staticmethod
     def _feature_keys(graph: dgl.DGLGraph) -> tuple[str, str, str]:
+        """Finds the atom, charge and bond feature keys, clean (_1) or noised (_t).
+
+        :param graph: Molecular graph.
+        :return: (atom key, charge key, bond key).
+        """
         a_key = "a_1" if "a_1" in graph.ndata.keys() else "a_t"
         c_key = "c_1" if "c_1" in graph.ndata.keys() else "c_t"
         e_key = "e_1" if "e_1" in graph.edata.keys() else "e_t"
         return a_key, c_key, e_key
 
     def categorical_fields(self) -> tuple[list[int], list[float]]:
-        """Atom types, formal charges and bond types, which the CTMC reference changes one at a
-        time. Positions and the number of atoms are kept."""
+        """Describes atom types, formal charges and bond types as the CTMC reference's fields.
+
+        :return: Number of classes and jump rate of each field.
+        """
         return [len(self.atom_type_map), NUM_CHARGES, NUM_BOND_TYPES], list(self.ctmc_rates)
 
     def encode_categorical(self, latents: DDGraph) -> CategoricalState:
-        """Coordinates are laid out as [atom types | charges | bonds], with one bond coordinate per
-        atom pair of the upper edge mask, i.e., including "no bond". Each atom is linked to its
-        charge and each bond to its two atoms, which is the structure the twist passes messages on."""
+        """Encodes molecules as [atom types | charges | bonds per upper atom pair], linking atom-charge and bond-atoms.
+
+        :param latents: Molecules.
+        :return: The categorical state.
+        """
         g = latents.graph
         a_key, c_key, e_key = self._feature_keys(g)
         device = g.ndata[a_key].device
@@ -230,8 +250,12 @@ class MoleculeProblemSetup(ProblemSetup[DDGraph]):
         return CategoricalState(tokens, field, owner, links, len(latents))
 
     def decode_categorical(self, latents: DDGraph, tokens: torch.Tensor) -> DDGraph:
-        """Writes `tokens` back as one-hot features. A bond is stored on both directed edges of its
-        atom pair, so the edge below the diagonal gets the same type as its partner above it."""
+        """Writes tokens back as one-hot features, mirroring each bond onto its reverse edge.
+
+        :param latents: Molecules.
+        :param tokens: Classes on the layout of encode_categorical(latents).
+        :return: Updated molecules; positions are kept.
+        """
         g = latents.graph.clone()
         a_key, c_key, e_key = self._feature_keys(g)
         device = g.ndata[a_key].device
@@ -254,14 +278,20 @@ class MoleculeProblemSetup(ProblemSetup[DDGraph]):
         return DDGraph(g, latents.ue_mask, latents.n_idx, latents.e_idx)
 
     def heat_clock_map(self, state: CategoricalState, heat_time: float) -> ClockMap:
-        """Clocks heat-smoothed over the molecule: atoms along bonds, bonds along shared atoms,
-        charges with their atom (see `adm.ctmc.molecular_clock_map`). "No bond" is flowmol's own
-        class for a missing bond, the one `_mols_to_graph` encodes it as."""
+        """Builds clocks heat-smoothed over the molecule, see adm.ctmc.molecular_clock_map.
+
+        :param state: Categorical state of the molecules.
+        :param heat_time: Heat time of the kernels.
+        :return: The clock map.
+        """
         return molecular_clock_map(state, heat_time, no_bond=bond_type_to_idx[None])
 
     def distance_features(self, latents: DDGraph) -> torch.Tensor:
-        """Morgan fingerprints, between which ABE measures Tanimoto distances. Molecules that RDKit
-        cannot fingerprint get an empty fingerprint, which is at distance 1 from everything."""
+        """Computes Morgan fingerprints; unparseable molecules get an empty one, at distance 1 from all.
+
+        :param latents: Molecules.
+        :return: Fingerprints of shape (n, FINGERPRINT_SIZE).
+        """
         mols = self._graph_to_mols(self.base_model.postprocess(latents.to("cpu")))
 
         fps = torch.zeros(len(mols), FINGERPRINT_SIZE)
@@ -279,7 +309,12 @@ class MoleculeProblemSetup(ProblemSetup[DDGraph]):
         return fps
 
     def distance(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        """Pairwise Tanimoto distances between fingerprints."""
+        """Computes pairwise Tanimoto distances between fingerprints.
+
+        :param a: Fingerprints of shape (n, f).
+        :param b: Fingerprints of shape (m, f).
+        :return: Distances of shape (n, m).
+        """
         inter = a @ b.T
         union = a.sum(1, keepdim=True) + b.sum(1) - inter
         return torch.where(union > 0, 1 - inter / union.clamp(min=1), torch.ones_like(inter))
@@ -477,7 +512,12 @@ class GEOMDrugsProblemSetup(MoleculeProblemSetup):
 
 
 def reverse_edges(g: dgl.DGLGraph, edges: torch.Tensor) -> torch.Tensor:
-    """The id of the edge v -> u for every edge u -> v of `edges`, or -1 where the graph has none."""
+    """Finds the reverse of each edge.
+
+    :param g: Graph.
+    :param edges: Edge ids u -> v.
+    :return: Ids of the edges v -> u, -1 where missing.
+    """
     src, dst = g.edges()
     n = g.num_nodes()
     keys = src.long() * n + dst.long()
@@ -488,7 +528,12 @@ def reverse_edges(g: dgl.DGLGraph, edges: torch.Tensor) -> torch.Tensor:
 
 
 def per_graph(x: DDGraph, values: torch.Tensor) -> DDGraph:
-    """Broadcasts one value per molecule of x to all of its node and edge features."""
+    """Broadcasts one value per molecule to all of its node and edge features.
+
+    :param x: Molecules.
+    :param values: One value per molecule.
+    :return: Graph-shaped values.
+    """
     graph = x._get_empty_graph()
     for key in x.graph.ndata:
         graph.ndata[key] = values[x.n_idx].unsqueeze(-1)

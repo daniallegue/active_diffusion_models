@@ -21,6 +21,10 @@ REFERENCES = {
 
 
 def style(ax):
+    """Applies the shared axes style.
+
+    :param ax: Matplotlib axes.
+    """
     ax.set_facecolor(SURFACE)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
@@ -30,7 +34,8 @@ def style(ax):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    """Plots one cloud of reference steps per reference law to references.png."""
+    parser = argparse.ArgumentParser(description="Plots step clouds of ABE's reference laws")
     parser.add_argument("--out", type=Path, default=Path("reports/mnist_islands/figures"))
     parser.add_argument("--n", type=int, default=2000, help="steps drawn in each cloud")
     parser.add_argument("--view", type=float, default=8.0, help="half-width of the clouds, in units of s")

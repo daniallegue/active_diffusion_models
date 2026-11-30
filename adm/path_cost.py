@@ -1,42 +1,3 @@
-"""Feynman-Kac path costs for ABE's reference process.
-
-ABE's target is the degenerate Schrodinger bridge: setting rho_1 := rho_t K_tau makes the bridge
-from rho_t to rho_1 with reference K_tau equal to the reference itself, so KL(P*||Q) = 0, nothing is
-estimated, and the tilt e^{beta alpha} is an h transform of K_tau that is exact on the pool. The
-target of line 5 is then
-
-    mu*_t  ∝  (rho_t K_tau) e^{beta alpha_t} 1_{F_t}.
-
-A state cost V adds the only thing an endpoint tilt cannot express. By Feynman-Kac the reference
-absorbs it,
-
-    dK^V_tau / dK_tau (path)  =  exp(-∫_0^tau V(X_s) ds),
-
-and the target becomes mu*_t ∝ (rho_t K^V_tau) e^{beta alpha_t} 1_{F_t}. This is motivation (3): the
-reachability factor, which favours endpoints reached *through* valid regions. It is not a function
-of the endpoint, so no choice of terminal reward reproduces it.
-
-**The implementation trap.** It is tempting to absorb V by renormalising the reference's transitions
-locally, to something proportional to Q(dy|x) e^{-V(x) dt}. That is a different process. The true
-Feynman-Kac law is the h transform
-
-    K^V(dy|x)  ∝  Q(dy|x) e^{-V(x) dt} h(y),      h(x) = E_Q[e^{-∫ V} | X_0 = x],
-
-and dropping h(y) makes the walk myopic: it avoids cost underfoot but is blind to cost ahead.
-Computing h means solving a backward problem, which is what the degenerate construction exists to
-avoid.
-
-The way out is that ABE never needs the normalised process. It needs *samples weighted toward* the
-target, and lines 5 and 6 already perform self-normalised importance sampling on the pool. So the
-particles are simulated under the plain reference Q and carry
-
-    log w_i  =  -∫_0^tau V(X^i_s) ds,
-
-which is an exact, h-free Radon-Nikodym derivative of K^V against K. The weight costs one surrogate
-call per step per particle and no backward solve. Hard constraints are the V = infinity case: the
-particle is killed, its weight is zero, and the path is pruned.
-"""
-
 from typing import Callable, Optional, Protocol
 from dataclasses import replace
 import math
@@ -44,25 +5,29 @@ import warnings
 
 import torch
 
+StateCost = Callable[[object], tuple[torch.Tensor, torch.Tensor]]
+
 
 class Disperser(Protocol):
-    """One increment of the reference process: a displacement of the given scale under `cfg`.
+    """One increment of the reference process; takes cfg per step so the Poisson rate can be thinned."""
 
-    `cfg` is passed per step rather than captured, because the Poisson reference's jump rate must be
-    thinned when a dispersal is split, and `simulate_path` is the only place that knows by how much.
-    Letting the caller bind the config instead makes that correction easy to forget, and forgetting
-    it is silent: the endpoint law gains a factor of `num_steps` more jumps.
-    """
+    def __call__(self, x, scale: float, cfg):
+        """Displaces latents by one increment.
 
-    def __call__(self, x, scale: float, cfg): ...
+        :param x: Current latents.
+        :param scale: Scale of the increment.
+        :param cfg: Reference config of the increment, from thinned_config.
+        :return: Displaced latents.
+        """
+        ...
 
 
 def thinned_config(cfg, num_steps: int):
-    """The reference config for one increment of a dispersal split into `num_steps`.
+    """Returns the reference config of one increment; only the Poisson rate needs thinning.
 
-    Only the Poisson reference needs it: its jump count is drawn as Poisson(jump_rate *
-    disperse_time), so the rate is thinned per step and the sum of the increments' counts is again
-    Poisson(jump_rate * disperse_time). The other references carry their whole scale in `scale`.
+    :param cfg: ABEConfig of the whole dispersal.
+    :param num_steps: Number of increments.
+    :return: Config whose Poisson jump count sums back to the whole dispersal's.
     """
     if num_steps <= 1 or cfg.reference != "poisson":
         return cfg
@@ -71,31 +36,16 @@ def thinned_config(cfg, num_steps: int):
 
 
 def per_step_scale(scale: float, num_steps: int, reference: str, alpha: float) -> float:
-    """The per-increment scale that leaves the endpoint law of the reference unchanged when a
-    dispersal of total `scale` is split into `num_steps` increments.
+    """Computes the increment scale that keeps the endpoint law when splitting a dispersal.
 
-    Gaussian and the alpha-stable Levy reference are stable laws, so splitting is exact at
-    s / n^{1/alpha} (alpha = 2 recovers the Gaussian's s / sqrt(n)). The Poisson reference splits
-    exactly too, once its rate is thinned by `thinned_config`.
-
-    The Student-t reference is *not* stable, so splitting genuinely distorts its endpoint law.
-    Measured as the worst relative gap between matched quantiles against a single displacement
-    (tests/test_path_cost.py):
-
-        reference        n=2     n=8    n=64
-        gaussian       0.015   0.006   0.015
-        levy a=1.5     0.012   0.014   0.008
-        poisson        0.038   (thinned)
-        student df=2   0.163   0.369   0.521
-        student df=5   0.086   0.148   0.186
-        student df=30  0.033   0.026   0.031
-
-    The distortion is in the body of the law, not the tail: at df = 2 the 0.999 quantile is
-    essentially unchanged. So a split Student-t keeps the heavy tail that Section 8 of the corridor
-    report found decisive for disconnected islands, while shifting its bulk. `simulate_path` warns
-    rather than refuses, because refusing would cost that tail for a distortion the caller may well
-    accept at small `num_steps`.
+    :param scale: Scale of the whole dispersal.
+    :param num_steps: Number of increments.
+    :param reference: Reference name; "levy" splits as n^{1/alpha}, the rest as sqrt(n).
+    :param alpha: Stability index of "levy".
+    :return: Per-increment scale.
     """
+    # Exact for gaussian, levy and thinned poisson; student-t is not stable, so its bulk shifts
+    # (its tail survives), see tests/test_path_cost.py for the measured distortion
     if num_steps <= 1:
         return scale
 
@@ -105,12 +55,14 @@ def per_step_scale(scale: float, num_steps: int, reference: str, alpha: float) -
     return scale / math.sqrt(num_steps)
 
 
-def _charge(state_cost, state, k: int, num_steps: int) -> tuple[torch.Tensor, torch.Tensor, float]:
-    """V, the alive mask and the trapezoid factor of state k of a path of `num_steps` increments.
+def _charge(state_cost: StateCost, state, k: int, num_steps: int) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """Evaluates the cost at state k with its trapezoid factor.
 
-    The trapezoid rule counts the two endpoints half. A cost with `interior_only` charges and kills
-    at the intermediate states only, so that it measures the path and leaves the endpoints to the
-    feasibility mask of line 5.
+    :param state_cost: Cost returning (V, alive); with `interior_only` endpoints are free.
+    :param state: Latents at step k.
+    :param k: Index of the state in 0..num_steps.
+    :param num_steps: Number of increments of the path.
+    :return: V, the alive mask, and the trapezoid factor.
     """
     v, ok = state_cost(state)
     v = v.clamp_min(0.0)
@@ -124,15 +76,15 @@ def _charge(state_cost, state, k: int, num_steps: int) -> tuple[torch.Tensor, to
 @torch.no_grad()
 def path_log_weight(
     states: list,
-    state_cost: Callable[[object], tuple[torch.Tensor, torch.Tensor]],
+    state_cost: StateCost,
     device: Optional[torch.device] = None,
 ) -> torch.Tensor:
-    """The Feynman-Kac log weight -int V of recorded paths, under a possibly newer `state_cost`.
+    """Re-prices recorded paths by their Feynman-Kac log weight -int V under a (newer) cost.
 
-    `states[k]` holds state k of every path, as recorded by the `monitor` of `simulate_path`, and
-    this applies exactly the rule `simulate_path` does, so on the cost a path was simulated under it
-    returns that path's `log_w`. Its use is to re-price old paths once the surrogate has learnt
-    more, which `simulate_path` cannot: it only sees the cost of the round it runs in.
+    :param states: states[k] is state k of every path, as recorded by simulate_path's monitor.
+    :param state_cost: Cost returning (V, alive).
+    :param device: Device of the output.
+    :return: Log weights of shape (n,), -inf for killed paths.
     """
     num_steps = len(states) - 1
     n = len(states[0]) if states else 0
@@ -152,12 +104,14 @@ def path_log_weight(
 
 @torch.no_grad()
 def bridge_points(xa: torch.Tensor, xb: torch.Tensor, s: float, m: int, generator: torch.Generator) -> torch.Tensor:
-    """m interior points of a Brownian bridge of per-increment scale s from xa to xb, of shape
-    (m, n, d), drawn from `generator` so that a diagnostic does not move the run's RNG.
+    """Samples interior points of a Brownian bridge between two recorded states.
 
-    A path recorded at `disperse_steps` states can step over a thin wall between two of them, which
-    is exactly the resolution limit of the cost. The bridge fills the gap in law, so a crossing
-    measured on it is the continuous path's and not the cost's own discretisation of it.
+    :param xa: Start states of shape (n, d).
+    :param xb: End states of shape (n, d).
+    :param s: Per-increment scale.
+    :param m: Number of interior points.
+    :param generator: Private RNG, so diagnostics do not move the run's RNG.
+    :return: Points of shape (m, n, d).
     """
     u = torch.arange(1, m + 1, device=xa.device, dtype=xa.dtype)[:, None, None] / (m + 1)
     noise = torch.randn((m, *xa.shape), generator=generator, dtype=xa.dtype).to(xa.device)
@@ -171,24 +125,21 @@ def simulate_path(
     num_steps: int,
     disperse: Disperser,
     cfg,
-    state_cost: Optional[Callable[[object], tuple[torch.Tensor, torch.Tensor]]] = None,
+    state_cost: Optional[StateCost] = None,
     device: Optional[torch.device] = None,
     monitor: Optional[Callable[[int, object], None]] = None,
 ) -> tuple[object, torch.Tensor, dict[str, float]]:
-    """Simulates the reference from `x0` for `num_steps` increments and accumulates the Feynman-Kac
-    log weight along the way.
+    """Simulates the reference in increments and accumulates the Feynman-Kac log weight -int V.
 
-    `monitor(k, state)` is called on every state k = 0..num_steps, e.g., to record the path for
-    `path_log_weight` or to measure it against an oracle. It must not draw from the global RNG, so
-    that observing a run does not change it.
-
-    Returns the endpoint, `log_w` of shape (n,), and diagnostics. With `num_steps == 1` and no state
-    cost this is exactly the single displacement of line 4, so the default path through the loop is
-    unchanged.
-
-    `state_cost` returns `(V, alive)` at a state: a non-negative cost per particle and a mask that is
-    False where the constraint is violated. A killed particle keeps its position, so that the batch
-    stays rectangular, but its weight is -inf and nothing downstream can select it.
+    :param x0: Start latents.
+    :param scale: Scale of the whole dispersal.
+    :param num_steps: Number of increments; 1 with no cost is a single displacement.
+    :param disperse: Takes one increment.
+    :param cfg: ABEConfig of the dispersal.
+    :param state_cost: Cost returning (V, alive), or None for zero weights.
+    :param device: Device of the weights.
+    :param monitor: Called as monitor(k, state) on every state; must not use the global RNG.
+    :return: Endpoint, log weights of shape (n,) (-inf if killed), and diagnostics.
     """
     n = len(x0)
     if n == 0 or scale <= 0 or num_steps < 1:
@@ -232,6 +183,7 @@ def simulate_path(
         x = disperse(x, s, step_cfg)
         accumulate(x, k + 1)
 
+    # Killed particles keep their position, so the batch stays rectangular, but cannot be selected
     log_w = log_w.masked_fill(~alive, float("-inf"))
 
     finite = log_w.isfinite()
@@ -250,25 +202,17 @@ def surrogate_state_cost(
     device: torch.device,
     floor: float = 1e-6,
     form: str = "surprise",
-) -> Callable[[object], tuple[torch.Tensor, torch.Tensor]]:
-    """The state cost of line 4 read off the surrogate: V(x) = -weight * log P(x is valid).
+) -> StateCost:
+    """Builds the state cost V(x) = -weight log P(valid) from the surrogate, with P = Phi(mu / sigma).
 
-    With labels centred to +-0.5, the GP's posterior mean is positive where it believes a point is
-    valid, so P(valid) = Phi(mu / sigma) and the cost is the surrogate's surprise, in nats, at
-    finding the particle there. It is zero where the surrogate is confident and grows without bound
-    where it is confident the particle is somewhere invalid.
-
-    With `hard`, the same rule that gates endpoints, mu + lambda sigma < 0, also kills a path that
-    crosses it. That is the difference the path cost buys: the feasibility constraint of line 5
-    applies to the whole trajectory rather than only to where it stops, so a point reachable only by
-    tunnelling through a region the surrogate is confident is invalid is no longer reachable.
-
-    `form="surprise"` is -log P(valid) itself. It is log 2 nats per unit time wherever the surrogate
-    knows nothing (mu = 0), so it charges for *unknown* space as much as for invalid space, and the
-    path cost is then mostly a near-constant offset that taxes exploration -- the opposite of what
-    the uncertainty acquisition asks for. `form="excess"` charges only the evidence of invalidity,
-    [log P_prior(valid) - log P(valid)]_+ with P_prior = Phi(0) = 1/2: zero at the prior and where
-    the surrogate leans valid, positive only where it leans invalid.
+    :param mean_and_uncertainty: Surrogate returning (mu, sigma) of latents.
+    :param weight: Weight of the cost.
+    :param hard: Also kill paths that cross mu + lambda sigma < 0.
+    :param feasibility_weight: lambda of the hard rule.
+    :param device: Device of the outputs.
+    :param floor: Lower clamp of sigma and P(valid).
+    :param form: "surprise" charges -log P; "excess" only its excess over the prior's log 2.
+    :return: Cost returning (V, alive).
     """
     if form not in ("surprise", "excess"):
         raise ValueError(f"unknown state cost form {form!r}")
@@ -298,25 +242,26 @@ def surrogate_state_cost(
 
 
 class OracleStateCost:
-    """V read off the true validity of the problem instead of the surrogate: infinite (hard) or
-    `weight` per unit time (soft) on invalid states. A diagnostic, not a method -- every call is a
-    verifier query that no budget counts.
-
-    Its use is as an upper bound. The surrogate cost can only prune a path once it is confident the
-    wall is there, which takes queries in the wall, and in the meantime a target reached by crossing
-    has usually been found. If the oracle cost cannot change where the pool goes, no surrogate cost
-    will; if it can, the gap between the two is what the surrogate's lag costs.
-
-    `interior_only` leaves the endpoints to the feasibility mask, so that the oracle prunes paths
-    and does not double as a perfect endpoint filter, which would confound the comparison.
-    """
+    """Diagnostic state cost from true validity, charging interior states only; its queries are unbudgeted."""
 
     interior_only = True
 
     def __init__(self, valid: Callable[[object], torch.Tensor], weight: float, hard: bool, device: torch.device):
+        """Stores the oracle.
+
+        :param valid: True validity of latents.
+        :param weight: Cost per unit time on invalid states.
+        :param hard: Kill paths through invalid states.
+        :param device: Device of the outputs.
+        """
         self.valid, self.weight, self.hard, self.device = valid, weight, hard, device
 
     def __call__(self, state) -> tuple[torch.Tensor, torch.Tensor]:
+        """Evaluates the cost.
+
+        :param state: Latents.
+        :return: V and the alive mask.
+        """
         ok = self.valid(state).to(self.device).bool()
         v = self.weight * (~ok).float()
         return v, ok if self.hard else torch.ones_like(ok)
@@ -330,19 +275,15 @@ def tilt_weights_with_offset(
     feasible: Optional[torch.Tensor] = None,
     ess_over_alive: bool = False,
 ) -> tuple[torch.Tensor, float]:
-    """Normalised weights w ∝ exp(beta * score + log_offset) on the feasible points.
+    """Computes weights w ~ exp(beta score + log_offset), lowering only beta to meet the ESS floor.
 
-    Identical to `adm.abe.tilt_weights` except that `log_offset` is held fixed while beta is
-    bisected against the ESS floor. That distinction is the point: beta is an exploration
-    temperature and may be lowered when the pool cannot support the tilt, whereas the path weight is
-    a Radon-Nikodym derivative between two reference processes. Scaling it with beta would quietly
-    change which reference the pool represents every time the ESS floor bound.
-
-    With `ess_over_alive`, the ESS is a fraction of the paths the offset left alive rather than of
-    the whole pool. A killed path is not a degenerate weight, it is a particle that does not exist,
-    and counting it caps the attainable ESS at the alive fraction: with half the paths pruned an
-    ESS floor of 0.5 would force beta to zero however flat the tilt. Without kills this is the
-    default exactly.
+    :param score: Acquisition score per particle.
+    :param beta: Tilt.
+    :param ess_min: Floor on ESS as a fraction of the particles.
+    :param log_offset: Fixed log weight per particle, e.g., the path weight; -inf if killed.
+    :param feasible: Feasibility mask, or None for all feasible.
+    :param ess_over_alive: Measure ESS against the particles left alive instead of all.
+    :return: Normalised weights and the beta used.
     """
     if feasible is None or not feasible.any():
         feasible = torch.ones_like(score, dtype=torch.bool)
@@ -350,8 +291,7 @@ def tilt_weights_with_offset(
     offset = torch.zeros_like(score) if log_offset is None else log_offset
     alive = feasible & offset.isfinite()
     if not alive.any():
-        # Everything was killed; fall back to the feasible set without the path weight, so that a
-        # round degrades to plain ABE rather than producing an undefined distribution
+        # Everything was killed: fall back to the feasible set without the path weight
         alive, offset = feasible, torch.zeros_like(score)
 
     def weights_at(b: float) -> torch.Tensor:

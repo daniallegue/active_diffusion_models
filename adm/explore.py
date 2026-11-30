@@ -62,7 +62,6 @@ class ExploreConfig:
     no_verifier: bool = False
     stop_when_solved: bool = False
     no_visualize: bool = False
-    save_batches: bool = False
 
     def __post_init__(self):
         # Create experiment directory if it doesn't exist
@@ -204,6 +203,10 @@ class ExploreLoop(Generic[D]):
         )
 
     def save_checkpoint(self, iteration: int):
+        """Saves the model as checkpoints/last.pt, and every `ckpt_every` iterations by number.
+
+        :param iteration: Current iteration.
+        """
         ckpt_dir = self.config.folder / "checkpoints"
         ckpt_dir.mkdir(parents=True, exist_ok=True)
 
@@ -288,10 +291,6 @@ class ExploreLoop(Generic[D]):
 
             # Store data
             batches.append(batch)
-            if self.config.save_batches:
-                batch_dir = self.config.folder / "batches"
-                batch_dir.mkdir(parents=True, exist_ok=True)
-                torch.save({"latents": batch.latents, "valids": batch.valids}, batch_dir / f"{i:04d}.pt")
 
             # Logging and visualization
             with self._timer("visualize"):
@@ -357,8 +356,15 @@ def build_loop(
     loop_cls: type[ExploreLoop] = ExploreLoop,
     **loop_kwargs: Any,
 ) -> ExploreLoop:
-    """Shared initialization logic for task-agnostic and task-directed. `loop_cls` and `loop_kwargs`
-    allow swapping in a different exploration loop, e.g., `ABELoop`."""
+    """Builds an exploration loop from CLI arguments, shared by all scripts.
+
+    :param args: Parsed arguments.
+    :param reward: Reward of the environment.
+    :param mean_weight: Weight of the surrogate mean in the exploration reward.
+    :param loop_cls: Loop class to build, e.g., ABELoop.
+    :param loop_kwargs: Extra keyword arguments of loop_cls.
+    :return: The loop.
+    """
     if args.seed is not None:
         torch.manual_seed(args.seed)
         np.random.seed(args.seed)
@@ -470,4 +476,3 @@ def add_global_args(parser):
     parser.add_argument("--video_fps", type=int, default=4)
     parser.add_argument("--no_visualize", action="store_true")
     parser.add_argument("--stop_when_solved", action="store_true")
-    parser.add_argument("--save_batches", action="store_true", help="Save every exploration batch's latents and validity")

@@ -86,29 +86,13 @@ class ProblemSetup(ABC, Generic[D]):
         scale: float,
         noise: Callable[[int, int], torch.Tensor],
     ) -> D:
-        """Perturb latents locally, used by ABE to disperse its pool under the reference process.
+        """Perturbs latents under ABE's reference process; non-tensor latents must override this.
 
-        Parameters
-        ----------
-        env : Environment[D]
-            The environment of the current model, e.g., to regenerate partially noised latents.
-        latents : D
-            The latents to perturb.
-        scale : float
-            The scale of the perturbation.
-        noise : Callable[[int, int], torch.Tensor]
-            Samples n displacements of dimension d with the given scale under ABE's reference law.
-
-        Returns
-        -------
-        D
-            The perturbed latents.
-
-        Notes
-        -----
-        The default adds `noise` to tensor latents. Other latents, e.g., molecular graphs, have no
-        meaningful sum with a displacement and must override this method, for example by noising the
-        latents to a time that depends on `scale` and regenerating them with the model.
+        :param env: Environment of the current model.
+        :param latents: Latents to perturb.
+        :param scale: Scale of the perturbation.
+        :param noise: Samples n displacements of dimension d under the reference law.
+        :return: Perturbed latents.
         """
         if not isinstance(latents, DDTensor):
             raise NotImplementedError(f"{type(self).__name__} must implement `disperse` for {type(latents).__name__} latents")
@@ -117,42 +101,43 @@ class ProblemSetup(ABC, Generic[D]):
         return DDTensor(latents.data + disp.reshape(latents.data.shape))  # type: ignore
 
     def categorical_fields(self) -> tuple[list[int], list[float]]:
-        """The categorical fields of the latents that ABE's CTMC reference acts on: their numbers
-        of classes and their jump rates per unit `disperse_time`. Only needed for `reference="ctmc"`."""
+        """Describes the categorical fields the CTMC reference acts on.
+
+        :return: Number of classes and jump rate of each field.
+        """
         raise NotImplementedError(f"{type(self).__name__} has no categorical fields for the CTMC reference")
 
     def encode_categorical(self, latents: D) -> CategoricalState:
-        """The categorical state of the latents, in the field order of `categorical_fields`."""
+        """Encodes latents as a categorical state, in the field order of categorical_fields.
+
+        :param latents: Latents.
+        :return: The categorical state.
+        """
         raise NotImplementedError(f"{type(self).__name__} has no categorical fields for the CTMC reference")
 
     def decode_categorical(self, latents: D, tokens: torch.Tensor) -> D:
-        """`latents` with their categorical coordinates set to `tokens`, on the layout of
-        `encode_categorical(latents)`. Everything else, e.g., positions, is kept."""
+        """Sets the categorical coordinates of latents, keeping everything else.
+
+        :param latents: Latents.
+        :param tokens: New classes on the layout of encode_categorical(latents).
+        :return: Updated latents.
+        """
         raise NotImplementedError(f"{type(self).__name__} has no categorical fields for the CTMC reference")
 
     def heat_clock_map(self, state: CategoricalState, heat_time: float) -> ClockMap:
-        """The `ClockMap` that smooths the CTMC reference's clock over the latents' own topology
-        with heat time `heat_time`, for `ctmc_topology="heat"`, e.g., over a molecule's bonds."""
+        """Builds the clock map that smooths the CTMC clock over the latents' topology.
+
+        :param state: Categorical state.
+        :param heat_time: Heat time of the kernels.
+        :return: The clock map.
+        """
         raise NotImplementedError(f"{type(self).__name__} has no topology for a heat clock")
 
     def distance_features(self, latents: D) -> Optional[torch.Tensor]:
-        """Features in which ABE measures distances between latents, for diverse selection and
-        for its trust region.
+        """Computes the features ABE measures distances in; flattened tensors by default.
 
-        Parameters
-        ----------
-        latents : D
-            The latents.
-
-        Returns
-        -------
-        torch.Tensor | None
-            A tensor of shape (n, d), or None to use the features of the uncertainty estimator.
-
-        Notes
-        -----
-        The default flattens tensor latents and returns None otherwise. Features should not depend on
-        arbitrary choices in the representation, such as the order or orientation of atoms.
+        :param latents: Latents.
+        :return: Features of shape (n, d), or None to use the uncertainty estimator's.
         """
         if isinstance(latents, DDTensor):
             return latents.data.flatten(1)
@@ -160,19 +145,11 @@ class ProblemSetup(ABC, Generic[D]):
         return None
 
     def distance(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        """Pairwise distances between two sets of distance features.
+        """Computes pairwise distances between features; Euclidean by default.
 
-        Parameters
-        ----------
-        a : torch.Tensor, shape (n, d)
-            The first set of features.
-        b : torch.Tensor, shape (m, d)
-            The second set of features.
-
-        Returns
-        -------
-        torch.Tensor, shape (n, m)
-            The pairwise distances. The default is Euclidean.
+        :param a: Features of shape (n, d).
+        :param b: Features of shape (m, d).
+        :return: Distances of shape (n, m).
         """
         return torch.cdist(a, b)
 
