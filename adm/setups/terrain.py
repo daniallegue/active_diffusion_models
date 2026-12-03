@@ -1,4 +1,4 @@
-from typing import Any, Callable, Optional
+from typing import Any, Callable, NamedTuple, Optional
 from argparse import ArgumentParser
 from pathlib import Path
 import os
@@ -8,6 +8,7 @@ from diffusiongym import DDTensor, BaseModel, OptimalTransportScheduler, Schedul
 from diffusiongym.utils import train_base_model
 from diffusiongym.base_models.one_dim_gmm import MLP
 from matplotlib.figure import Figure
+from matplotlib.patches import Rectangle
 import matplotlib.pyplot as plt
 
 from .problem_setup import ProblemSetup
@@ -15,22 +16,37 @@ from adm.uncertainty import UncertaintyEstimator
 from adm.utils import Batch
 
 
-# Terrain variants as (amplitude, sigma, terraced); amplitude < 0 is a valley, > 0 a mountain
-TERRAINS: dict[str, tuple[float, float, bool]] = {
-    "flat": (0.0, 1.0, False),
-    "valley_narrow": (-3.0, 0.4, False),
-    "valley_wide": (-3.0, 0.9, False),
-    "mountain_narrow": (3.0, 0.4, False),
-    "mountain_wide": (3.0, 0.9, False),
-    "terraced_mountain": (3.0, 0.6, True),
+class TerrainSpec(NamedTuple):
+    """A terrain variant; amplitude < 0 is a valley, > 0 a mountain."""
+
+    amp: float
+    sigma: float
+    terraced: bool
+    bridged: bool = False  # one bimodal island: the bumps sit a short gap apart, joined by a land bridge
+
+
+# New variants go last, so the grid indices of running sweeps stay put
+TERRAINS: dict[str, TerrainSpec] = {
+    "flat": TerrainSpec(0.0, 1.0, False),
+    "valley_narrow": TerrainSpec(-3.0, 0.4, False),
+    "valley_wide": TerrainSpec(-3.0, 0.9, False),
+    "mountain_narrow": TerrainSpec(3.0, 0.4, False),
+    "mountain_wide": TerrainSpec(3.0, 0.9, False),
+    "terraced_mountain": TerrainSpec(3.0, 0.6, True),
+    "bimodal": TerrainSpec(0.0, 1.0, False, bridged=True),
 }
 
 
 class Terrain:
-    """Height field h(x, y) of two island bumps at (+-c, 0) plus a Gaussian valley or mountain at the origin."""
+    """Height field h(x, y) of two island bumps at (+-c, 0) plus a Gaussian valley or mountain at the origin.
+
+    A bridge of positive width joins the discs along y = 0 into one bimodal island; its surface is h like
+    everywhere else, i.e. the saddle between the bumps.
+    """
 
     def __init__(self, amp: float, sigma: float, terraced: bool, centre: float = 2.0,
-                 radius: float = 1.0, island_height: float = 1.0, rings: int = 4, sharp: float = 80.0):
+                 radius: float = 1.0, island_height: float = 1.0, rings: int = 4, sharp: float = 80.0,
+                 bridge: float = 0.0):
         """Stores the terrain parameters.
 
         :param amp: Amplitude of the central Gaussian.
@@ -41,10 +57,15 @@ class Terrain:
         :param island_height: Island height H.
         :param rings: Number of terraces.
         :param sharp: Sharpness of the terrace steps.
+        :param bridge: Width of the land bridge between the discs; 0 leaves them disconnected.
         """
+        if bridge < 0 or bridge > 2 * radius:
+            raise ValueError(f"bridge width must lie in [0, 2R], got {bridge}")
+
         self.amp, self.sigma, self.terraced = amp, sigma, terraced
         self.c, self.R, self.H = centre, radius, island_height
         self.rings, self.sharp = rings, sharp
+        self.bridge = bridge
 
     def _island(self, x: torch.Tensor, y: torch.Tensor, cx: float) -> torch.Tensor:
         """Computes the height of one radially symmetric island.
@@ -146,9 +167,24 @@ class Terrain:
         """
         return ((xy[:, 0] - cx) ** 2 + xy[:, 1] ** 2) <= self.R**2
 
+    def on_bridge(self, xy: torch.Tensor) -> torch.Tensor:
+        """Tests whether (x, y) lies on the land bridge, which runs centre to centre so it overlaps both discs.
+
+        :param xy: Points with x, y in the first two columns.
+        :return: Mask of shape (n,); all False without a bridge.
+        """
+        if self.bridge <= 0:
+            return torch.zeros(len(xy), dtype=torch.bool, device=xy.device)
+
+        return (xy[:, 0].abs() <= self.c) & (xy[:, 1].abs() <= self.bridge / 2)
+
 
 class TerrainIslandsProblemSetup(ProblemSetup[DDTensor]):
-    """Disconnected source and target islands on a 3D terrain; valid iff on an island disc and within tol of h."""
+    """Source and target islands on a 3D terrain; valid iff on an island disc (or the bridge) and within tol of h.
+
+    The default variants leave the islands disconnected; "bimodal" puts them `terrain_bridge_gap` apart and joins
+    them by a `terrain_bridge_width` land bridge, so the valid region is one island with two bumps.
+    """
 
     def __init__(self, args: dict[str, Any], device: Optional[torch.device] = None):
         """Reads the terrain from `terrain_*` arguments and builds or loads the base model.
@@ -164,9 +200,17 @@ class TerrainIslandsProblemSetup(ProblemSetup[DDTensor]):
         if self.variant not in TERRAINS:
             raise ValueError(f"unknown terrain {self.variant!r}, expected one of {list(TERRAINS)}")
 
-        amp, sigma, terraced = TERRAINS[self.variant]
-        self.terrain = Terrain(amp, sigma, terraced, centre=args.get("terrain_centre", 2.0),
-                               radius=args.get("terrain_radius", 1.0))
+        spec = TERRAINS[self.variant]
+        radius = args.get("terrain_radius", 1.0)
+        centre, bridge = args.get("terrain_centre", 2.0), 0.0
+        if spec.bridged:
+            gap = args.get("terrain_bridge_gap", 0.1)
+            bridge = args.get("terrain_bridge_width", 0.1)
+            if gap <= 0 or bridge <= 0:
+                raise ValueError(f"a bridged terrain needs positive gap and width, got {gap}, {bridge}")
+            centre = radius + gap / 2
+
+        self.terrain = Terrain(spec.amp, spec.sigma, spec.terraced, centre=centre, radius=radius, bridge=bridge)
         self.tol = args.get("terrain_tol", 0.1)
         self.dispersal = args.get("terrain_dispersal", "ambient")
         if self.dispersal not in ("ambient", "surface"):
@@ -190,7 +234,12 @@ class TerrainIslandsProblemSetup(ProblemSetup[DDTensor]):
         :param parser: Parser to extend.
         """
         parser.add_argument("--terrain", type=str, choices=list(TERRAINS), default="flat")
-        parser.add_argument("--terrain_centre", type=float, default=2.0, help="Islands at (+-c, 0)")
+        parser.add_argument("--terrain_centre", type=float, default=2.0,
+                            help="Islands at (+-c, 0); bridged variants set it from terrain_bridge_gap instead")
+        parser.add_argument("--terrain_bridge_gap", type=float, default=0.1,
+                            help="Bridge length, i.e. the gap between the discs, in bridged variants")
+        parser.add_argument("--terrain_bridge_width", type=float, default=0.1,
+                            help="Bridge width in bridged variants")
         parser.add_argument("--terrain_radius", type=float, default=1.0)
         parser.add_argument("--terrain_tol", type=float, default=0.1,
                             help="How far off the surface a point may be and still be valid")
@@ -240,13 +289,14 @@ class TerrainIslandsProblemSetup(ProblemSetup[DDTensor]):
         return self.surface_gap(samples).abs() <= self.tol
 
     def validity(self, samples: DDTensor, kwargs: dict[str, Any]) -> torch.Tensor:
-        """Tests samples for lying on an island's surface.
+        """Tests samples for lying on an island's surface, the bridge included.
 
         :param samples: Samples.
         :param kwargs: Unused.
         :return: Mask of shape (n,).
         """
-        return ((self.in_source(samples) | self.in_target_xy(samples)) & self.on_surface(samples)).bool()
+        footprint = self.in_source(samples) | self.in_target_xy(samples) | self.terrain.on_bridge(samples.data)
+        return (footprint & self.on_surface(samples)).bool()
 
     def in_target(self, samples: DDTensor) -> torch.Tensor:
         """Tests samples for lying on the target island's surface.
@@ -267,7 +317,8 @@ class TerrainIslandsProblemSetup(ProblemSetup[DDTensor]):
         return (x > -c + R) & (x < c - R) & (y.abs() <= R)
 
     def in_shortcut(self, samples: DDTensor) -> torch.Tensor:
-        """Tests samples for invalid points between the islands, read by ABE's crossing diagnostics.
+        """Tests samples for invalid points between the islands, read by ABE's crossing diagnostics; valid bridge
+        points are not shortcuts.
 
         :param samples: Samples.
         :return: Mask of shape (n,).
@@ -320,7 +371,7 @@ class TerrainIslandsProblemSetup(ProblemSetup[DDTensor]):
         :return: Progress in [0, 1].
         """
         c, R = self.terrain.c, self.terrain.R
-        return ((samples.data[:, 0] - (-c + R)) / (2 * c - 2 * R)).clamp(0, 1)
+        return ((samples.data[:, 0] - (-c + R)) / max(2 * c - 2 * R, 1e-9)).clamp(0, 1)
 
     @property
     def feature_layer(self) -> str:
@@ -388,6 +439,9 @@ class TerrainIslandsProblemSetup(ProblemSetup[DDTensor]):
         axes[1].scatter(many[:, 0], many[:, 1], s=1, alpha=0.2, color="0.4")
         for cx in (-self.terrain.c, self.terrain.c):
             axes[1].add_patch(plt.Circle((cx, 0), self.terrain.R, fill=False, color="k"))
+        if self.terrain.bridge > 0:
+            w = self.terrain.bridge
+            axes[1].add_patch(Rectangle((-self.terrain.c, -w / 2), 2 * self.terrain.c, w, fill=False, color="k"))
         axes[1].set_aspect("equal"); axes[1].set_xlabel("x"); axes[1].set_ylabel("y")
         fig.suptitle(f"terrain = {self.variant}")
         return fig

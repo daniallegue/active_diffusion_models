@@ -1,6 +1,7 @@
 # pixi environments
 .pixi/*
 !.pixi/config.toml
+envs/*/.pixi/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -230,3 +231,4 @@ cluster/
 # reports
 reports/
 tests/
+docs/
