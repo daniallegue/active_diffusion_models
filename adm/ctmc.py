@@ -497,7 +497,7 @@ class CTMCRecord:
 
 
 class CTMCDisperser:
-    """`path_cost.Disperser` taking one (twisted) CTMC step per call and recording the path."""
+    """`dispersal.Disperser` taking one (twisted) CTMC step per call and recording the path."""
 
     def __init__(
         self,

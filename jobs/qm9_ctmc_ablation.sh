@@ -10,7 +10,7 @@
 
 # One arm of the CTMC reference ablation on QM9, the categorical analogue of the --abe_reference
 # sweep: the clock sets the tails, the twist is a learned proposal whose correction keeps the target
-# exact. "regenerate" is the FlowMol-regeneration dispersal, reweighted by -int V only, as baseline.
+# exact. "regenerate" is the FlowMol-regeneration dispersal, as baseline.
 #
 #   sbatch jobs/qm9_ctmc_ablation.sh <clock> <twist> [param] [heat_time]
 #
@@ -77,7 +77,7 @@ fi
 
 FOLDER="$SCRATCH/adm/qm9_ctmc/${CLOCK}${PARAM:+_$PARAM}${HEAT:+_heat$HEAT}_twist${TWIST}"
 
-# Same setup as jobs/qm9_abe.sh, with the dispersal as a costed path of 8 steps
+# Same setup as jobs/qm9_abe.sh, with the dispersal in 8 steps so the twist has a path to act on
 pixi run python -m adm.abe \
     qm9 \
     gp \
@@ -90,18 +90,11 @@ pixi run python -m adm.abe \
     --sample_batch_size 128 \
     --ft_lr 1e-4 \
     --ft_batch_size 64 \
-    --ft_steps 500 \
-    --abe_bridge none \
+    --abe_fit_steps 500 \
     --abe_pool_size 512 \
-    --abe_proposal_size 128 \
     --abe_query_budget 16 \
     --abe_exclusion_radius 0.2 \
-    --abe_distill_size 512 \
-    --abe_trust_samples 64 \
-    --abe_trust_radius 1.0 \
     --abe_disperse_steps 8 \
-    --abe_state_cost surrogate \
-    --abe_state_cost_form excess \
     $REF_ARGS \
     $TOPO_ARGS \
     $TWIST_ARGS

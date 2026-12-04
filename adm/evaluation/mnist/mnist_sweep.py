@@ -11,7 +11,7 @@ from ...abe import ABELoop, ABEConfig, add_abe_args
 from ...explore import build_loop, add_global_args
 from ...setups.mnist_latent import MNISTLatentProblemSetup
 from ...uncertainty import uncertainty_estimators
-from ..reachability_sweep import SCALE
+from ..reachability_sweep import ARMS as REACH_ARMS
 
 
 ARMS: dict[str, dict[str, Any]] = {
@@ -19,7 +19,7 @@ ARMS: dict[str, dict[str, Any]] = {
     "actflow-nodps": {"method": "actflow", "no_uncertainty": True},
     "actflow@dps100": {"method": "actflow", "dps_weight": 100.0},
     "actflow@dps300": {"method": "actflow", "dps_weight": 300.0},
-    **{arm: SCALE[arm] for arm in ("abe+mass@gaussian", "abe+mass@levy", "abe+mass@student")},
+    **{arm: REACH_ARMS[arm] for arm in ("abe@gaussian", "abe@levy", "abe@student")},
 }
 
 

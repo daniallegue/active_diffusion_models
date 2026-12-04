@@ -16,21 +16,14 @@ SLOTS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4"]
 MARKERS = ["o", "s", "^", "D", "v"]
 INK, MUTED, GRID, SURFACE = "#0b0b0b", "#52514e", "#e4e3df", "#fcfcfb"
 
-# One figure per question: references (does a heavy tail keep ABE ahead?) and path cost
+# One figure per question: does a heavy-tailed Gamma keep ABE ahead?
 FIGURES = {
     "references": {
         "actflow": "ActFlow",
-        "abe+mass@gaussian": "ABE, Gaussian Q",
-        "abe+mass@student": "ABE, Student-t Q (df 2)",
-        "abe+mass@levy": "ABE, Lévy Q (α 1)",
-        "abe+mass@poisson": "ABE, compound Poisson Q",
-    },
-    "path_cost": {
-        "actflow": "ActFlow",
-        "abe+mass@gaussian": "ABE, Gaussian Q",
-        "abe-hard+all@gaussian": "ABE + hard cost, Gaussian Q",
-        "abe+mass@levy": "ABE, Lévy Q",
-        "abe-hard+all@levy": "ABE + hard cost, Lévy Q",
+        "abe@gaussian": "ABE, Gaussian Γ",
+        "abe@student": "ABE, Student-t Γ (df 2)",
+        "abe@levy": "ABE, Lévy Γ (α 1)",
+        "abe@poisson": "ABE, compound Poisson Γ",
     },
 }
 
@@ -94,12 +87,10 @@ def write_table(rows: list[dict], path: Path):
     print(f"wrote {path}")
 
 
-# (arm, baseline): every ABE arm against ActFlow, then each ablation against the arm it modifies
+# (arm, baseline): every ABE arm against ActFlow, then each heavy tail against the Gaussian
 PAIRS = [
-    *((f"abe+mass@{q}", "actflow") for q in ("gaussian", "student", "levy", "poisson")),
-    *((f"abe-hard+all@{q}", "actflow") for q in ("gaussian", "levy")),
-    *((f"abe+mass@{q}", "abe+mass@gaussian") for q in ("student", "levy", "poisson")),
-    *((f"abe-hard+all@{q}", f"abe+mass@{q}") for q in ("gaussian", "levy")),
+    *((f"abe@{q}", "actflow") for q in ("gaussian", "student", "levy", "poisson")),
+    *((f"abe@{q}", "abe@gaussian") for q in ("student", "levy", "poisson")),
 ]
 
 

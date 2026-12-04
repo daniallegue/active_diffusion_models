@@ -8,18 +8,17 @@
 #SBATCH --time=03:00:00
 #SBATCH --output=slurm-%x-%A_%a.out
 
-# ActFlow vs the best ABE so far (reports/reachability/degenerate_fixes.md) on the disconnected
-# islands and on the islands joined by a corridor, as the gap grows, under four reference measures.
+# ActFlow vs ABE on the disconnected islands and on the islands joined by a corridor, as the gap
+# grows, under four dispersal kernels Gamma.
 #
-# 2 families x 5 gaps x 9 arms x 10 seeds = 900 cells, one per array task:
-#   actflow                   DPS on GP uncertainty, dps_weight 30 as in abe_corridor
-#   abe+mass@{gaussian,student,levy,poisson}       no path cost, positives carry no target mass
-#   abe-hard+all@{gaussian,student,levy,poisson}   the best path-cost arm
+# 2 families x 5 gaps x 5 arms x 10 seeds = 500 cells, one per array task:
+#   actflow                            DPS on GP uncertainty, dps_weight 30 as in abe_corridor
+#   abe@{gaussian,student,levy,poisson}
 # Every arm spends 3200 queries (ABE 100 x 32, ActFlow 50 x 64), and none stops at the first hit.
 #
 # Submit on CSD3 (pre-train the base models once, then the array once they exist):
 #   jid=$(sbatch --parsable --array=0 jobs/islands_scale.sh pretrain)
-#   sbatch --dependency=afterok:$jid --array=0-899%200 jobs/islands_scale.sh
+#   sbatch --dependency=afterok:$jid --array=0-499%200 jobs/islands_scale.sh
 # Smoke test first, with two cells and 2 rounds:
 #   SMOKE=1 sbatch --array=0-1 --time=00:20:00 jobs/islands_scale.sh
 # Aggregate once it is done (from the repo root):
@@ -44,27 +43,23 @@ ARGS=(
     --dir "$OUT"
     --families islands corridor
     --lengths 0.5 1.0 1.5 2.0 3.0
-    --arms actflow
-           abe+mass@gaussian abe+mass@student abe+mass@levy abe+mass@poisson
-           abe-hard+all@gaussian abe-hard+all@student abe-hard+all@levy abe-hard+all@poisson
+    --arms actflow abe@gaussian abe@student abe@levy abe@poisson
     --seeds 0 1 2 3 4 5 6 7 8 9
     --corridor_width 0.2
     --num_iters $NUM_ITERS
     --equal_budget
-    # ABE, as in degenerate_fixes.md
-    --abe_bridge none
+    # ABE
     --abe_pool_size 256
-    --abe_proposal_size 128
     --abe_query_budget 32
-    --abe_distill_size 256
-    --abe_trust_samples 32
+    --abe_init_samples 256
+    # --abe_fit_steps keeps its default of 300: the terrain ablation showed 100 cost validity
     # ActFlow, as in abe_corridor
     --samples_per_iter 64
     --dps_weight 30
     --feat_timestep 0.9
     --ft_min_dataset_size 64
-    # shared
     --ft_steps 100
+    # shared
     --ft_lr 1e-4
     --ft_batch_size 64
     --num_steps 100

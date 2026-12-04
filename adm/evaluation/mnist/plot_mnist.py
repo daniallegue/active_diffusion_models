@@ -29,15 +29,15 @@ ARMS = {
     "actflow-nodps": ("ActFlow, no DPS", 3),
     "actflow@dps100": ("ActFlow, DPS 100", 4),
     "actflow@dps300": ("ActFlow, DPS 300", 6),
-    "abe+mass@gaussian": ("ABE, Gaussian Q", 1),
-    "abe+mass@student": ("ABE, Student-t Q", 2),
-    "abe+mass@levy": ("ABE, Lévy Q", 7),
+    "abe@gaussian": ("ABE, Gaussian Q", 1),
+    "abe@student": ("ABE, Student-t Q", 2),
+    "abe@levy": ("ABE, Lévy Q", 7),
 }
 PANELS = {
     "ActFlow: DPS ablation": ["actflow-nodps", "actflow", "actflow@dps100", "actflow@dps300"],
-    "ActFlow against ABE": ["actflow", "abe+mass@gaussian", "abe+mass@student", "abe+mass@levy"],
+    "ActFlow against ABE": ["actflow", "abe@gaussian", "abe@student", "abe@levy"],
 }
-PROCESS_ARMS = ["actflow-nodps", "actflow", "actflow@dps300", "abe+mass@gaussian", "abe+mass@levy"]
+PROCESS_ARMS = ["actflow-nodps", "actflow", "actflow@dps300", "abe@gaussian", "abe@levy"]
 SNAPSHOTS = [0, 320, 960, 1600, 3200]
 
 

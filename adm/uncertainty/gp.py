@@ -7,16 +7,23 @@ from .uncertainty_estimator import UncertaintyEstimator
 
 
 class GPUncertaintyEstimator(UncertaintyEstimator[D]):
+    # The uncertainty is the latent posterior variance; ABE takes its square root for sigma_t
+    returns_variance = True
+
     @classmethod
     def add_args(cls, parser: ArgumentParser):
         parser.add_argument("--gp_kernel", type=str, choices=["linear", "rbf"], default="rbf")
         parser.add_argument("--gp_lengthscale", type=float, default=0.1)
+        parser.add_argument("--gp_noise", type=float, default=None,
+                            help="Pins the likelihood noise variance; unset keeps gpytorch's default")
 
     def _init_estimator(self):
         feats = torch.empty(0, self.feat_dim, device=self.device)
         labels = torch.empty(0, device=self.device)
 
         self.likelihood = gpytorch.likelihoods.GaussianLikelihood().to(self.device)
+        if self.args.get("gp_noise") is not None:
+            self.likelihood.noise = self.args["gp_noise"]
         self.model = GPModel(
             feats,
             labels,
@@ -33,7 +40,9 @@ class GPUncertaintyEstimator(UncertaintyEstimator[D]):
 
     def _mean_and_uncertainty(self, feats: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         with gpytorch.settings.fast_pred_var(), gpytorch.settings.max_root_decomposition_size(500):
-            posterior = self.likelihood(self.model(feats))
+            # Latent f, not the noisy predictive: same mean, and the variance differs only by the noise
+            # constant, so DPS gradients are unchanged while ABE's sigma_t is purely epistemic
+            posterior = self.model(feats)
 
         return posterior.mean, posterior.variance
 

@@ -6,7 +6,7 @@
 #SBATCH --time=12:00:00
 #SBATCH --array=0-29
 
-# ActFlow vs ABE vs ABE with a path cost, on the corridor (detour ratio 1, the control) and the
+# ActFlow vs ABE under four dispersal kernels Gamma, on the corridor (detour ratio 1, the control) and the
 # hook (detour ratio 3.9, where the route and the shortcut disagree).
 #
 # 2 families x 5 arms x 3 seeds = 30 cells, one per array task. Aggregate afterwards with:
@@ -34,6 +34,5 @@ pixi run python -m adm.evaluation.reachability_sweep \
     --gp_lengthscale 0.1 \
     --num_iters 100 \
     --abe_query_budget 32 \
-    --abe_bridge cfm \
-    --abe_bridge_steps 200 \
+    --abe_fit_steps 500 \
     --no_visualize

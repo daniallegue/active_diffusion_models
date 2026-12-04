@@ -11,11 +11,11 @@ from ..abe import ABELoop, ABEConfig, add_abe_args
 from ..explore import build_loop, add_global_args
 from ..setups.terrain import TERRAINS, TerrainIslandsProblemSetup
 from ..uncertainty import uncertainty_estimators
-from .reachability_sweep import ALL_ARMS as _BASE_ARMS
+from .reachability_sweep import ARMS as _BASE_ARMS
 
 
 def _tagged(name: str, tag: str) -> str:
-    """Inserts a variant tag before an arm's reference, e.g. abe+mass@levy -> abe+mass+mix@levy.
+    """Inserts a variant tag before an arm's reference, e.g. abe@levy -> abe+surf@levy.
 
     :param name: Arm name.
     :param tag: Variant tag.
@@ -25,20 +25,27 @@ def _tagged(name: str, tag: str) -> str:
     return f"{base}+{tag}@{ref}" if ref else f"{name}+{tag}"
 
 
-# +mix: the mixture trust region as first run (fixed point targets); +mixtb: the anchor regressed onto the
-# old model and backtracking to rho; +mixrs: that plus fresh smoothed bridge draws and alpha scaled by the ESS;
-# +surf: the reference as Brownian motion on the terrain surface
-_MIX_LEGACY = {"abe_trust": "mixture", "abe_mixture_teacher": False, "abe_mixture_backtrack": 0, "abe_mixture_resample": False}
-_MIX_TB = {**_MIX_LEGACY, "abe_mixture_teacher": True, "abe_mixture_backtrack": 3}
-_MIX_RS = {**_MIX_TB, "abe_mixture_resample": True}
+# +surf: Gamma as Brownian motion on the terrain surface instead of a flat displacement in R^3
 _ABE = {k: v for k, v in _BASE_ARMS.items() if v["method"] == "abe"}
-_MIX = {
-    _tagged(k, tag): {**v, **flags}
-    for k, v in _ABE.items()
-    for tag, flags in (("mix", _MIX_LEGACY), ("mixtb", _MIX_TB), ("mixrs", _MIX_RS))
+_SURF = {_tagged(k, "surf"): {**v, "terrain_dispersal": "surface"} for k, v in _ABE.items()}
+# Baselines of the ActFlow paper: recursive fine-tuning without (rec-nf) and with (rec-f) the verifier, and
+# ActFlow at three DPS weights
+_ACTFLOW = {
+    "rec-nf": {"method": "actflow", "no_uncertainty": True, "no_verifier": True},
+    "rec-f": {"method": "actflow", "no_uncertainty": True},
+    **{f"actflow@dps{w:g}": {"method": "actflow", "dps_weight": float(w)} for w in (10, 30, 100)},
 }
-_SURF = {_tagged(k, "surf"): {**v, "terrain_dispersal": "surface"} for k, v in {**_ABE, **_MIX}.items()}
-ALL_ARMS = {**_BASE_ARMS, **_MIX, **_SURF}
+# Ablations of ABE aimed at mass on the target island: +fit100 restores 100 fine-tuning steps per round (ABE's
+# default is 300, which lowers eps_fit), +sepR coarsens the balanced weighting to R_sep = R/10, so fewer source groups
+# share the mass of q_t
+_LEVY = _SURF["abe+surf@levy"]
+_ABLATE = {
+    "abe+surf+fit100@levy": {**_LEVY, "abe_fit_steps": 100},
+    "abe+surf+sep3+fit100@levy": {**_LEVY, "abe_sep_radius": 0.3, "abe_fit_steps": 100},
+    "abe+surf+sep3@levy": {**_LEVY, "abe_sep_radius": 0.3},
+    "abe+surf+sep5@levy": {**_LEVY, "abe_sep_radius": 0.5},
+}
+ALL_ARMS = {**_BASE_ARMS, **_SURF, **_ACTFLOW, **_ABLATE}
 
 
 def cell_name(terrain: str, arm: str, seed: int) -> str:
@@ -78,8 +85,11 @@ def run_cell(args: argparse.Namespace, terrain: str, arm: str, seed: int):
         return
 
     overrides = dict(ALL_ARMS[arm])
-    if overrides.get("abe_disperse_steps") == "auto":
-        raise ValueError("the terrain has no Domain to resolve 'auto' disperse steps against yet")
+    method = overrides["method"]
+    per_round = args.abe_query_budget if method == "abe" else args.samples_per_iter
+    if method == "actflow" and args.equal_budget:
+        # ActFlow spends samples_per_iter queries a round and ABE abe_query_budget
+        overrides["num_iters"] = max(1, round(args.num_iters * args.abe_query_budget / args.samples_per_iter))
 
     cell_args = argparse.Namespace(**{
         **vars(args),
@@ -90,10 +100,12 @@ def run_cell(args: argparse.Namespace, terrain: str, arm: str, seed: int):
         "seed": seed,
         "terrain_base_ckpt": str(base_ckpt(args, terrain, seed)),
         "stop_when_solved": False,
+        # Snapshots of the model at the same query counts for every arm, whatever its round size
+        **({"eval_every": max(1, args.eval_queries // per_round)} if args.eval_queries > 0 else {}),
     })
 
     t0 = time.perf_counter()
-    if overrides["method"] == "abe":
+    if method == "abe":
         loop = build_loop(cell_args, reward=DummyReward(), mean_weight=0, loop_cls=ABELoop,
                           abe_config=ABEConfig.construct_from_args(cell_args))
     else:
@@ -106,11 +118,13 @@ def run_cell(args: argparse.Namespace, terrain: str, arm: str, seed: int):
         sample = loop.env.batch_sample(args.final_eval_samples, args.eval_batch_size).sample
 
     metrics = loop.problem.compute_metrics(sample, {})
-    per_round = args.abe_query_budget if overrides["method"] == "abe" else loop.config.samples_per_iter
     result = {
         "terrain": terrain,
         "arm": arm,
         "seed": seed,
+        "method": method,
+        "per_round": per_round,
+        "eval_every": cell_args.eval_every,
         "budget": loop.config.num_iters * per_round,
         "runtime": runtime,
         **summary,
@@ -146,6 +160,10 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
         sub.add_argument("--grid_index", type=int, default=None, help="Run only this cell")
         sub.add_argument("--final_eval_samples", type=int, default=2048)
+        sub.add_argument("--equal_budget", action="store_true",
+                         help="Scale ActFlow's rounds so it spends as many queries as ABE")
+        sub.add_argument("--eval_queries", type=int, default=0,
+                         help="Evaluate every arm each time this many queries are spent; 0 keeps --eval_every")
 
     return parser
 

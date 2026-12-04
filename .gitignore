@@ -2,6 +2,7 @@
 .pixi/*
 !.pixi/config.toml
 envs/*/.pixi/
+envs/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

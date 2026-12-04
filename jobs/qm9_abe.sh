@@ -15,7 +15,6 @@ cd ~/adm
 module load eth_proxy
 
 GP_KERNEL=${1:-linear}
-TRUST_RADIUS=${2:-1.0}
 
 # Decide GP kernel arguments
 if [[ "$GP_KERNEL" == "linear" ]]; then
@@ -25,10 +24,10 @@ else
     GP_KERNEL_ARG="--gp_kernel rbf --gp_lengthscale $GP_KERNEL"
 fi
 
-FOLDER="$SCRATCH/adm/qm9_abe/abe_${GP_KERNEL}_${TRUST_RADIUS}"
+FOLDER="$SCRATCH/adm/qm9_abe/abe_${GP_KERNEL}"
 
-# Exclusion radius is a Tanimoto distance between Morgan fingerprints, and the trust radius is
-# the Girsanov KL summed over all atoms and bonds, so both differ in scale from the toy setups
+# Distances are Tanimoto distances between Morgan fingerprints, so the radii differ in scale from
+# the toy setups
 pixi run python -m adm.abe \
     qm9 \
     gp \
@@ -41,12 +40,7 @@ pixi run python -m adm.abe \
     --sample_batch_size 128 \
     --ft_lr 1e-4 \
     --ft_batch_size 64 \
-    --ft_steps 500 \
-    --abe_bridge none \
+    --abe_fit_steps 500 \
     --abe_pool_size 512 \
-    --abe_proposal_size 128 \
     --abe_query_budget 16 \
-    --abe_exclusion_radius 0.2 \
-    --abe_distill_size 512 \
-    --abe_trust_samples 64 \
-    --abe_trust_radius $TRUST_RADIUS
+    --abe_exclusion_radius 0.2
