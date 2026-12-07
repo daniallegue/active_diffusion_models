@@ -8,6 +8,37 @@ from diffusiongym.utils import dict_to_device
 from argparse import ArgumentParser
 
 
+class DistanceFeatureExtractor(nn.Module, Generic[D]):
+    """Serves the problem setup's own distance features to the surrogate.
+
+    With this the surrogate and ABE's grouping, certified net and reachability read one geometry instead of
+    two: on molecules that is Morgan fingerprints under Tanimoto, rather than flow activations under an
+    inner product. The setup must define distance_features; it recomputes them per call, which costs an
+    RDKit pass over the batch.
+
+    Parameters
+    ----------
+    problem : ProblemSetup[D]
+        The setup whose distance_features to read.
+    device : torch.device
+        Device the features are returned on.
+    """
+
+    def __init__(self, problem, device):
+        super().__init__()
+        self.problem = problem
+        self.device = device
+
+    def forward(self, latents: D, **_: Any) -> torch.Tensor:
+        feats = self.problem.distance_features(latents)
+        if feats is None:
+            raise ValueError(
+                f"--feat_source distance needs {type(self.problem).__name__}.distance_features, which "
+                "returned None; use --feat_source flow for this setup"
+            )
+        return feats.to(self.device)
+
+
 class FlowFeatureExtractor(nn.Module, Generic[D]):
     """Makes it possible to extract features from a specific layer of a flow model.
 

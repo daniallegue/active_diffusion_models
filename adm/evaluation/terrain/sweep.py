@@ -7,11 +7,11 @@ from pathlib import Path
 import torch
 from diffusiongym import DummyReward
 
-from ..abe import ABELoop, ABEConfig, add_abe_args
-from ..explore import build_loop, add_global_args
-from ..setups.terrain import TERRAINS, TerrainIslandsProblemSetup
-from ..uncertainty import uncertainty_estimators
-from .reachability_sweep import ARMS as _BASE_ARMS
+from ...abe import ABELoop, ABEConfig, add_abe_args
+from ...explore import build_loop, add_global_args
+from ...setups.terrain import TERRAINS, TerrainIslandsProblemSetup
+from ...uncertainty import uncertainty_estimators
+from ..reachability_sweep import ARMS as _BASE_ARMS
 
 
 def _tagged(name: str, tag: str) -> str:
@@ -45,7 +45,9 @@ _ABLATE = {
     "abe+surf+sep3@levy": {**_LEVY, "abe_sep_radius": 0.3},
     "abe+surf+sep5@levy": {**_LEVY, "abe_sep_radius": 0.5},
 }
-ALL_ARMS = {**_BASE_ARMS, **_SURF, **_ACTFLOW, **_ABLATE}
+# Surrogate with one lengthscale per coordinate and the noise, fitted on the marginal likelihood every round
+_SURROGATE = {"abe+surf+gpfit@levy": {**_LEVY, "gp_ard": True, "gp_fit_steps": 50, "gp_fit_noise": True}}
+ALL_ARMS = {**_BASE_ARMS, **_SURF, **_ACTFLOW, **_ABLATE, **_SURROGATE}
 
 
 def cell_name(terrain: str, arm: str, seed: int) -> str:

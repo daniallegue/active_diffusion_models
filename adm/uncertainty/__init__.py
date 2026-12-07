@@ -1,7 +1,7 @@
 from .uncertainty_estimator import UncertaintyEstimator
 from .gp import GPUncertaintyEstimator
 from .ensemble import EnsembleUncertaintyEstimator
-from .uncertainty_estimator import FlowFeatureExtractor
+from .uncertainty_estimator import FlowFeatureExtractor, DistanceFeatureExtractor
 
 
 uncertainty_estimators = {
@@ -13,5 +13,6 @@ uncertainty_estimators = {
 __all__ = [
     "UncertaintyEstimator",
     "FlowFeatureExtractor",
+    "DistanceFeatureExtractor",
     "uncertainty_estimators",
 ]

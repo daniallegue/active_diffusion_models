@@ -20,6 +20,10 @@ REFERENCES: dict[str, dict[str, Any]] = {
     "student": {"abe_reference": "student", "abe_reference_df": 2.0},
     "levy": {"abe_reference": "levy", "abe_reference_alpha": 1.0},
     "poisson": {"abe_reference": "poisson"},
+    # Step size learned from which step sizes open new groups, started at and floored by the Levy law above
+    "adaptive": {"abe_reference": "adaptive", "abe_reference_alpha": 1.0},
+    # The same, but a new group is worth its distance to the nearest earlier group, which favours jumps
+    "adaptive_dist": {"abe_reference": "adaptive", "abe_reference_alpha": 1.0, "abe_adapt_signal": "distance"},
 }
 
 # Each arm is a set of overrides on top of the command line: ActFlow, and ABE under each Gamma

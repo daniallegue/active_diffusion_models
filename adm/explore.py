@@ -15,7 +15,8 @@ import time
 import csv
 
 from .inf_methods.dps import RewardGradient
-from .uncertainty import UncertaintyEstimator, FlowFeatureExtractor, uncertainty_estimators
+from .uncertainty import (UncertaintyEstimator, FlowFeatureExtractor, DistanceFeatureExtractor,
+                          uncertainty_estimators)
 from .setups import setups as problem_setups
 from .setups.problem_setup import ProblemSetup
 from .utils import write_video, filter_out_invalids, Batch, serialize_args, setup_logger
@@ -375,12 +376,15 @@ def build_loop(
     problem_setup = problem_setups[args.problem_setup](vars(args), device=device)
 
     # Construct feature extractor for uncertainty quantification
-    feat_extractor = FlowFeatureExtractor(
-        problem_setup.base_model,
-        layer=problem_setup.feature_layer,
-        timestep=config.feat_timestep,
-        postprocess=problem_setup.postprocess_features,
-    )
+    if args.feat_source == "distance":
+        feat_extractor = DistanceFeatureExtractor(problem_setup, device)
+    else:
+        feat_extractor = FlowFeatureExtractor(
+            problem_setup.base_model,
+            layer=problem_setup.feature_layer,
+            timestep=config.feat_timestep,
+            postprocess=problem_setup.postprocess_features,
+        )
 
     # Probe the feature extractor for testing and obtaining the dimensionality of the features
     x, kwargs = problem_setup.base_model.sample_p0(1)
@@ -454,6 +458,9 @@ def add_global_args(parser):
 
     # Uncertainty estimator
     parser.add_argument("--feat_timestep", type=float, default=0.9)
+    parser.add_argument("--feat_source", type=str, choices=["flow", "distance"], default="flow",
+                        help="'flow' reads the base model's activations; 'distance' reads the setup's "
+                             "distance_features, the same ones ABE groups and certifies in")
     parser.add_argument("--dps_weight", type=float, default=100)
 
     # Fine-tuning

@@ -45,13 +45,19 @@ class ABEConfig:
     # Dispersal kernel Gamma of the reference R_t = p_t^phi Gamma
     step_size: float = 0.05          # eps, diffusion coefficient of Gamma
     disperse_time: float = 1.0       # tau, time the model samples are dispersed for
-    reference: Literal["gaussian", "student", "levy", "poisson", "ctmc"] = "gaussian"  # "ctmc" jumps categorical fields
+    reference: Literal["gaussian", "student", "levy", "poisson", "adaptive", "ctmc"] = "gaussian"  # "ctmc" jumps categorical fields
     reference_df: float = 2.0        # degrees of freedom of "student"
     reference_alpha: float = 1.5     # stability index of "levy", in (0, 2]
     disperse_steps: int = 1          # increments of the dispersal; same endpoint law, finer crossing diagnostics
     jump_rate: float = 0.2           # Poisson rate of jumps per unit time of "poisson"
     jump_scale: float = 1.0          # std of each jump of "poisson"
     max_jump: float = 5.0            # cap on the norm of a dispersal step, for heavy tails
+
+    # Adaptive step size ("adaptive"): Gamma's clock is learned from which step sizes open new R_sep groups
+    adapt_bins: int = 12             # step sizes, log-spaced from s/4 to max_jump
+    adapt_floor: float = 0.1         # mass kept on the Levy clock, so Gamma_t >= floor * Gamma_levy (reachability)
+    adapt_decay: float = 0.9         # per-round discount of the discovery counts
+    adapt_signal: Literal["groups", "distance"] = "groups"  # a new group scores 1, or its distance to the nearest / R_sep
 
     # CTMC dispersal
     ctmc_clock: Literal["gaussian", "levy", "student", "poisson"] = "gaussian"  # see ctmc.make_clock
@@ -71,6 +77,9 @@ class ABEConfig:
     tilt: float = 5.0                # beta_t
     cost_weight: float = 1.0         # alpha_t, weight of the soft invalidity cost psi_t
     cost_lambda: float = 0.25        # lambda in psi_t = (mu_hat + lambda sigma)_-; Lemma A.7 needs lambda >= c_t
+    cost_scale: Literal["margin", "probability", "calibrated"] = "margin"  # units of psi_t; see half_bridge_score
+    explore_weight: float = 1.0      # weight of sigma_t in the score; sigma predicts INVALID on molecules
+    calib_min: int = 64              # queries of each class before "calibrated" trusts its Platt fit
     ess_min: float = 0.1             # floor on ESS(w) / N; beta_t is lowered to meet it and the realised value logged
     query_budget: int = 16           # B, incl. the reserved query
     exclusion_radius: float = 0.05   # delta, of the net the certified set is stored on
@@ -96,6 +105,16 @@ class ABEConfig:
 
         if self.disperse_steps < 1:
             raise ValueError(f"disperse_steps must be at least 1, got {self.disperse_steps}")
+
+        if self.reference == "adaptive":
+            if self.disperse_steps != 1:
+                raise ValueError("the adaptive reference draws one step size per particle, so it needs disperse_steps=1")
+
+            if self.adapt_signal not in ("groups", "distance"):
+                raise ValueError(f"unknown adapt_signal {self.adapt_signal!r}")
+
+            if self.adapt_bins < 2 or not (0 < self.adapt_floor <= 1) or not (0 < self.adapt_decay <= 1):
+                raise ValueError("adaptive needs adapt_bins >= 2, adapt_floor in (0, 1] and adapt_decay in (0, 1]")
 
         if self.ctmc_clock != "gaussian" and self.reference != "ctmc":
             raise ValueError(f"ctmc_clock={self.ctmc_clock!r} only acts on reference='ctmc'")
@@ -178,6 +197,8 @@ class ABELoop(ExploreLoop[D]):
         # Certified set S_t, stored on a delta-net, as points and their features
         self._cert: Optional[D] = None
         self._cert_feats: Optional[torch.Tensor] = None
+        self._cert_queried: Optional[torch.Tensor] = None
+        self._platt: Optional[tuple[float, float]] = None
 
         # Oracle crossing diagnostics, on problems with a shortcut region
         self._diagnose = isinstance(x, DDTensor) and hasattr(self.problem, "in_shortcut")
@@ -191,6 +212,11 @@ class ABELoop(ExploreLoop[D]):
             num_classes, _ = self.problem.categorical_fields()
             self.twist = TwistNet(num_classes, self.abe.twist_hidden, self.abe.twist_layers).to(self.device).eval()
             self.twist_opt = torch.optim.Adam(self.twist.parameters(), lr=self.abe.twist_lr)
+
+        # Learned step-size law of the adaptive reference
+        self.adaptive: Optional[AdaptiveClock] = None
+        if self.abe.reference == "adaptive":
+            self.adaptive = AdaptiveClock(math.sqrt(self.abe.step_size * self.abe.disperse_time), self.abe, self.device)
 
         if isinstance(x, DDTensor):
             self.latent_shape = x.data.shape[1:]
@@ -254,12 +280,12 @@ class ABELoop(ExploreLoop[D]):
         ref_cfg = cfg if cfg is not None else self.abe
 
         def noise(n: int, d: int) -> torch.Tensor:
-            return sample_reference(n, d, scale, ref_cfg, self.device, reference)
+            return sample_reference(n, d, scale, ref_cfg, self.device, reference, self.adaptive)
 
         # Setups that run the reference's clock on their own geometry, e.g., Brownian motion on a
         # surface, read the reference and its random variance off `noise`
         noise.reference = reference or ref_cfg.reference  # type: ignore[attr-defined]
-        noise.clock = lambda n: sample_clock(n, scale, ref_cfg, self.device, reference)  # type: ignore[attr-defined]
+        noise.clock = lambda n: sample_clock(n, scale, ref_cfg, self.device, reference, self.adaptive)  # type: ignore[attr-defined]
         return self.problem.disperse(self.env, x, scale, noise)
 
     def smooth(self, x: D) -> D:
@@ -399,9 +425,75 @@ class ABELoop(ExploreLoop[D]):
 
         return mean, uncert
 
+    @property
+    def _psi_threshold(self) -> float:
+        """:return: The psi_t above which a design counts as penalised, matched to the cost scale."""
+        return 0.5 if self.abe.cost_scale in ("probability", "calibrated") else 0.0
+
+    def fit_calibration(self) -> dict[str, float]:
+        """Platt-scales mu_hat to p(valid), so psi_t's threshold follows the data instead of sitting at zero.
+
+        The surrogate is fit on +-0.5 labels of which most are positive, so mu_hat regresses well above zero
+        -- on QM9 it is +0.33 +- 0.10 and negative on 0.25% of queries, which is why (mu_hat + lambda sigma)_-
+        never fires however well mu_hat ranks. A two-parameter logistic on the (mu_hat, valid) pairs already
+        in the trace puts the decision boundary where the classes actually balance.
+
+        The pairs are the mu_hat recorded when each design was queried, not what today's surrogate would say,
+        so the fit lags the GP by design: it is a running calibration set, and refitting it needs no labels.
+
+        :return: Diagnostics, empty until both classes are represented `calib_min` times.
+        """
+        mu, y = [], []
+        for e in self._trace:
+            if "mu" in e:
+                mu += e["mu"].tolist()
+                y += [float(v) for v in e["valid"]]
+        if len(mu) < self.abe.calib_min:
+            return {}
+
+        x = torch.tensor(mu, device=self.device)
+        t = torch.tensor(y, device=self.device)
+        if min(t.sum().item(), (1 - t).sum().item()) < 2:
+            return {}
+
+        # Standardised input, so the two parameters are on comparable scales for the optimiser
+        mu_m, mu_s = x.mean(), x.std().clamp_min(1e-6)
+        z = (x - mu_m) / mu_s
+        a = torch.zeros(1, device=self.device, requires_grad=True)
+        b = torch.zeros(1, device=self.device, requires_grad=True)
+        opt = torch.optim.LBFGS([a, b], max_iter=100, line_search_fn="strong_wolfe")
+
+        def closure():
+            opt.zero_grad()
+            loss = torch.nn.functional.binary_cross_entropy_with_logits(a * z + b, t)
+            loss.backward()
+            return loss
+
+        opt.step(closure)  # type: ignore[arg-type]
+        with torch.no_grad():
+            # Fold the standardisation back in, so the stored pair applies to raw mu_hat
+            self._platt = (float(a / mu_s), float(b - a * mu_m / mu_s))
+            p = torch.sigmoid(a * z + b)
+            return {"calib_a": self._platt[0], "calib_b": self._platt[1],
+                    "calib_brier": ((p - t) ** 2).mean().item()}
+
     @torch.no_grad()
     def half_bridge_score(self, x: D) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Computes the terminal reward sigma_t - alpha_t psi_t of the half-bridge (line 4).
+
+        Two scales for psi_t:
+
+        - "margin", the default: psi_t = (mu_hat + lambda sigma)_-, in the units of the +-0.5 labels. It is
+          zero wherever the pessimistic estimate is non-negative, so a surrogate whose mu_hat never goes
+          negative never penalises anything, whatever its confidence.
+        - "probability": psi_t = Phi(-lambda - mu_hat / sigma), the posterior probability that a design is
+          invalid, with lambda holding the threshold back by lambda standard deviations exactly as it does in
+          the margin form. It is scale-free, so it is readable across problems and unaffected by a mis-scaled
+          prior variance, and it exceeds 1/2 exactly where the margin form is positive. It is never exactly
+          zero, so alpha_t weighs a penalty that is always on.
+        - "calibrated": psi_t = p(invalid | mu_hat) from `fit_calibration`, with lambda a logit-scale margin.
+          Unlike the other two it does not assume the decision boundary is mu_hat = 0, which on an
+          imbalanced label set it is not. Falls back to "margin" until the Platt fit exists.
 
         :param x: Latents.
         :return: Score, sigma_t and psi_t of shape (n,); all zero without a fitted surrogate.
@@ -411,8 +503,15 @@ class ABELoop(ExploreLoop[D]):
             return zeros, zeros, zeros
 
         mean, sigma = self.surrogate(x)
-        psi = (-(mean + self.abe.cost_lambda * sigma)).clamp_min(0)
-        return sigma - self.abe.cost_weight * psi, sigma, psi
+        if self.abe.cost_scale == "calibrated" and self._platt is not None:
+            a, b = self._platt
+            psi = torch.sigmoid(-(a * mean + b) - self.abe.cost_lambda)
+        elif self.abe.cost_scale == "probability":
+            z = mean / sigma.clamp_min(1e-6)
+            psi = torch.distributions.Normal(0.0, 1.0).cdf(-self.abe.cost_lambda - z)
+        else:
+            psi = (-(mean + self.abe.cost_lambda * sigma)).clamp_min(0)
+        return self.abe.explore_weight * sigma - self.abe.cost_weight * psi, sigma, psi
 
     def update_uncertainty_estimator(self, batches: list[Batch[D]]):
         """Fits the surrogate on validity labels centred to +-0.5, so the GP's zero prior means "unknown".
@@ -429,11 +528,12 @@ class ABELoop(ExploreLoop[D]):
 
     # ------------------------------------------------------------------ certified set S_t
 
-    def _add_to_net(self, x: D, feats: torch.Tensor):
+    def _add_to_net(self, x: D, feats: torch.Tensor, queried: bool = False):
         """Adds points to the certified set, skipping any within delta of a stored point or of each other.
 
         :param x: Latents.
         :param feats: Their features.
+        :param queried: Whether these points have already gone to the verifier, so the reserved query skips them.
         """
         if len(x) == 0:
             return
@@ -451,6 +551,8 @@ class ABELoop(ExploreLoop[D]):
         x, feats = take(x, picked), feats[picked]
         self._cert = x if self._cert is None else cat([self._cert, x])
         self._cert_feats = feats if self._cert_feats is None else torch.cat([self._cert_feats, feats])
+        flags = torch.full((len(x),), queried, dtype=torch.bool, device=self.device)
+        self._cert_queried = flags if self._cert_queried is None else torch.cat([self._cert_queried, flags])
 
     @torch.no_grad()
     def grow_certified(self, candidates: D) -> int:
@@ -476,15 +578,25 @@ class ABELoop(ExploreLoop[D]):
 
     @torch.no_grad()
     def reserved(self) -> Optional[D]:
-        """Picks the reserved query argmax_{z in S_t} sigma_t(z).
+        """Picks the reserved query argmax_{z in S_t} sigma_t(z), over the points S_t not already verified.
 
-        :return: One latent, or None without a surrogate or a certified set.
+        S_t collects both this round's reachable candidates and every verified design, so without the mask the
+        argmax re-queries a known-valid molecule whenever reachability finds nothing: a wasted query whose
+        answer is already in D^+. Returning None instead hands that query back to the pool.
+
+        :return: One latent, or None without a surrogate, a certified set, or an unqueried point in it.
         """
         if not self.abe.reserved_query or self._cert is None or not self._surrogate_fitted:
             return None
 
-        _, sigma = self.surrogate(self._cert)
-        return take(self._cert, sigma.argmax().reshape(1))
+        fresh = (~self._cert_queried).nonzero().squeeze(1)
+        if len(fresh) == 0:
+            return None
+
+        _, sigma = self.surrogate(take(self._cert, fresh))
+        pick = fresh[sigma.argmax()]
+        self._cert_queried[pick] = True
+        return take(self._cert, pick.reshape(1))
 
     # ------------------------------------------------------------------ verified target q_t
 
@@ -495,12 +607,13 @@ class ABELoop(ExploreLoop[D]):
         the nearest. The centres are R_sep-separated, so their number is at most the packing number.
 
         :param x: Verified designs.
+        :return: Per design, 0 if it joined a group, else its distance to the nearest earlier centre (R_sep if none).
         """
         if len(x) == 0:
-            return
+            return torch.zeros(0, device=self.device)
 
         feats = self.features(x)
-        groups = []
+        groups, opened = [], []
         centres = self._centres if self._centres is not None else feats[:0]
         for j in range(len(x)):
             f = feats[j:j + 1]
@@ -509,8 +622,10 @@ class ABELoop(ExploreLoop[D]):
                 k = int(d.argmin())
                 if d[k] <= self.abe.sep_radius:
                     groups.append(k)
+                    opened.append(0.0)
                     continue
 
+            opened.append(float(d[k]) if len(centres) > 0 else self.abe.sep_radius)
             centres = torch.cat([centres, f])
             groups.append(len(centres) - 1)
 
@@ -518,7 +633,8 @@ class ABELoop(ExploreLoop[D]):
         self._pos = x if self._pos is None else cat([self._pos, x])
         self._pos_feats = feats if self._pos_feats is None else torch.cat([self._pos_feats, feats])
         self._pos_group = torch.cat([self._pos_group, torch.tensor(groups, dtype=torch.long, device=self.device)])
-        self._add_to_net(x, feats)
+        self._add_to_net(x, feats, queried=True)
+        return torch.tensor(opened, device=self.device)
 
     def balanced_weights(self) -> torch.Tensor:
         """Computes w_t (Definition A.15): mass 1/M_t per group, split uniformly inside it.
@@ -593,6 +709,7 @@ class ABELoop(ExploreLoop[D]):
         samples_to_solve_clean = None
         totals = {"query_A": 0, "query_A_cross": 0}
         history: list[dict[str, float]] = []
+        adapt_weights: list[list[float]] = []
 
         # D^+_0 <- valid samples of mu_theta_0 (line 1); these do not enter D_0 or the query count
         init = self.query(self.sample_model(cfg.init_samples))
@@ -612,6 +729,10 @@ class ABELoop(ExploreLoop[D]):
                 states: list = []
                 source = self.sample_model(cfg.pool_size)
                 pool, log_w, path_info = self.disperse_path(source, (lambda k, x: states.append(x)) if self._diagnose else None)
+                if self.adaptive is not None:
+                    pool_clock = self.adaptive.last
+                    if pool_clock is None or len(pool_clock) != len(pool):
+                        raise RuntimeError("the adaptive clock must be drawn once per pool particle")
                 score, sigma, psi = self.half_bridge_score(pool)
                 weights, beta = tilt_weights(score, cfg.tilt, cfg.ess_min, log_w)
                 metrics.update(self.fit_twist_on_pool(beta * score))
@@ -647,7 +768,20 @@ class ABELoop(ExploreLoop[D]):
                 if solved and samples_to_solve is None:
                     samples_to_solve = total_samples
 
-                self.add_positives(take(batch.latents.to(self.device), batch.valids.nonzero().squeeze(1).to(self.device)))
+                valid_idx = batch.valids.nonzero().squeeze(1).to(self.device)
+                opened = self.add_positives(take(batch.latents.to(self.device), valid_idx))
+                if self.adaptive is not None:
+                    # Credit each pool query (not the reserved one) to its step size: did it open a new group, and
+                    # under "distance" how far from the groups it already had
+                    opened_q = torch.zeros(len(batch), device=self.device)
+                    opened_q[valid_idx] = opened
+                    from_pool = q_idx >= 0
+                    reward = opened_q[from_pool] / cfg.sep_radius if cfg.adapt_signal == "distance" else (opened_q[from_pool] > 0).float()
+                    self.adaptive.update(pool_clock[q_idx[from_pool]], reward)
+                    adapt_weights.append(self.adaptive.weights.tolist())
+                    metrics["adapt_step"] = self.adaptive.step()
+                    metrics["adapt_opened"] = (opened_q[from_pool] > 0).float().sum().item()
+                    metrics["adapt_reward"] = reward.sum().item()
                 if self._diagnose:
                     query_diag = self.query_diagnostics(batch, q_idx, pool_cross)
                     metrics.update(query_diag)
@@ -667,12 +801,16 @@ class ABELoop(ExploreLoop[D]):
                 metrics["reserved_valid"] = float(batch.valids[-1]) if z_unc is not None else float("nan")
                 metrics["beta"] = beta
                 metrics["ess"] = effective_sample_size(weights)
-                metrics["psi_mass"] = weights[psi > 0].sum().item()
+                metrics["psi_mass"] = weights[psi > self._psi_threshold].sum().item()
+                metrics["psi_mean"] = (weights * psi).sum().item()
                 metrics["sigma_mean"] = (weights * sigma).sum().item()
                 metrics["positives"] = len(self._pos) if self._pos is not None else 0
                 metrics["groups"] = len(self._centres) if self._centres is not None else 0
                 metrics["certified"] = len(self._cert) if self._cert is not None else 0
                 metrics["reachable"] = reachable
+                # Recalibrate on this round's answers, then report what the surrogate is worth
+                metrics.update(self.fit_calibration())
+                metrics.update(self.surrogate_auc())
 
             # Fit theta_{t+1} to the verified target q_t (lines 6-7)
             with self._timer("finetune"):
@@ -682,6 +820,15 @@ class ABELoop(ExploreLoop[D]):
             with self._timer("uncertainty_update"):
                 if not self.config.no_uncertainty:
                     self.update_uncertainty_estimator(batches)
+                    if getattr(self.uncertainty, "args", {}).get("gp_fit_steps", 0) > 0:
+                        metrics.update({f"gp_ls{k}": v for k, v in enumerate(self.uncertainty.lengthscale)})
+                        metrics["gp_noise"] = self.uncertainty.noise
+                        metrics["gp_outputscale"] = self.uncertainty.outputscale
+                        # Exact, so the surrogate can be rebuilt offline; the log rounds to 2 decimals
+                        self._trace[-1]["gp_ls"] = self.uncertainty.lengthscale
+                        self._trace[-1]["gp_noise"] = metrics["gp_noise"]
+                        self._trace[-1]["gp_outputscale"] = metrics["gp_outputscale"]
+                    metrics.update(self.feature_diagnostics(pool))
 
             if self._diagnose:
                 history.append({k: metrics[k] for k in HISTORY_KEYS if k in metrics})
@@ -716,6 +863,10 @@ class ABELoop(ExploreLoop[D]):
             "solved": samples_to_solve is not None,
             "samples_to_solve": samples_to_solve,
         }
+        if self.adaptive is not None:
+            summary["adapt_grid"] = self.adaptive.grid.tolist()
+            summary["adapt_prior"] = self.adaptive.prior.tolist()
+            summary["adapt_weights"] = adapt_weights
         if self._diagnose:
             summary.update({
                 "samples_to_solve_clean": samples_to_solve_clean,
@@ -741,6 +892,41 @@ class ABELoop(ExploreLoop[D]):
             mean, sigma = self.surrogate(batch.latents.to(self.device))
             entry["mu"], entry["sigma"] = mean.cpu(), sigma.cpu()
         self._trace.append(entry)
+
+    def surrogate_auc(self) -> dict[str, float]:
+        """Measures how well the surrogate ranks queried designs by validity, over the whole trace.
+
+        An AUC near 1/2 means the half-bridge has nothing to steer with, however the score is shaped; well
+        above it means any failure to steer is in psi_t or the tilt, not in the surrogate. AUC(sigma) below
+        1/2 says sigma_t marks designs that turn out INVALID, so the explore term works against validity.
+
+        :return: AUC of mu_hat and of sigma against validity, empty until both classes appear.
+        """
+        mu, sg, y = [], [], []
+        for e in self._trace:
+            if "mu" in e:
+                mu += e["mu"].tolist()
+                sg += e["sigma"].tolist()
+                y += [bool(v) for v in e["valid"]]
+        if not mu or len(set(y)) < 2:
+            return {}
+
+        label = torch.tensor(y)
+        n1, n0 = int(label.sum()), int((~label).sum())
+
+        def auc(score: list[float]) -> float:
+            # Mann-Whitney U over mid-ranks, so ties count a half
+            s = torch.tensor(score)
+            order = s.argsort()
+            ranks = torch.empty_like(s)
+            ranks[order] = torch.arange(1, len(s) + 1, dtype=s.dtype)
+            for v in torch.unique(s):
+                tie = s == v
+                if tie.sum() > 1:
+                    ranks[tie] = ranks[tie].mean()
+            return ((ranks[label].sum() - n1 * (n1 + 1) / 2) / (n1 * n0)).item()
+
+        return {"auc_mu": auc(mu), "auc_sigma": auc(sg), "auc_n": float(len(mu))}
 
     # ------------------------------------------------------------------ oracle diagnostics
 
@@ -768,6 +954,38 @@ class ABELoop(ExploreLoop[D]):
 
         return band, left
 
+    @torch.no_grad()
+    def feature_diagnostics(self, pool: D) -> dict[str, float]:
+        """Describes the features phi the surrogate sees, which set the scale of sigma_t.
+
+        A kernel reads only phi, so when sigma_t collapses the cause is usually here rather than in the GP:
+        a linear kernel gives prior variance proportional to ||phi||^2, and features that barely vary over
+        the pool, or that sit far from every verified design in a metric the kernel cannot see, both show up
+        as a near-constant sigma_t.
+
+        :param pool: This round's pool.
+        :return: Feature norm, spread, effective rank, and distance from the pool to D^+.
+        """
+        feats = self.features(pool)
+        if feats.numel() == 0:
+            return {}
+
+        out = {
+            "feat_dim": float(feats.shape[1]),
+            "feat_norm": feats.norm(dim=1).mean().item(),
+            "feat_spread": feats.std(dim=0).mean().item() if len(feats) > 1 else 0.0,
+        }
+        if len(feats) > 1:
+            # Effective rank: exp of the entropy of the normalised spectrum, so 1 means the pool is a single
+            # direction and feat_dim means it fills the space
+            sv = torch.linalg.svdvals(feats - feats.mean(0, keepdim=True))
+            p = sv / sv.sum().clamp_min(1e-12)
+            out["feat_erank"] = torch.exp(-(p * p.clamp_min(1e-12).log()).sum()).item()
+        if self._pos_feats is not None and len(self._pos_feats) > 0:
+            out["feat_pos_dist"] = self.distance(feats, self._pos_feats).min(1).values.mean().item()
+
+        return out
+
     def pool_diagnostics(
         self, pool: D, weights: torch.Tensor, band: torch.Tensor, cross: torch.Tensor, left: torch.Tensor,
     ) -> dict[str, float]:
@@ -778,7 +996,7 @@ class ABELoop(ExploreLoop[D]):
         :param band: Whether each path entered the shortcut region.
         :param cross: Whether each path crossed through it between sides.
         :param left: Whether each path left the valid set.
-        :return: Diagnostics, incl. band_known, the share of the region where psi_t > 0.
+        :return: Diagnostics, incl. band_known, the share of the region psi_t penalises.
         """
         samples = self.base_model.postprocess(pool)
         in_A = self.problem.in_target(samples).to(self.device) & self.problem.validity(samples, {}).to(self.device).bool()
@@ -798,7 +1016,7 @@ class ABELoop(ExploreLoop[D]):
             gx, gy = torch.meshgrid(torch.linspace(xmin, xmax, 21), torch.linspace(ymin, ymax, 7), indexing="ij")
             grid = DDTensor(torch.stack([gx.flatten(), gy.flatten()], dim=1).reshape(-1, *self.latent_shape)).to(self.device)
             _, _, psi = self.half_bridge_score(grid)
-            out["band_known"] = (psi > 0).float().mean().item()
+            out["band_known"] = (psi > self._psi_threshold).float().mean().item()
 
         return out
 
@@ -860,6 +1078,74 @@ def cat(xs: list[D]) -> D:
     return type(non_empty[0]).collate(non_empty)
 
 
+class AdaptiveClock:
+    """Learned step-size law of the "adaptive" reference: the random variance (clock) of each displacement.
+
+    With probability `adapt_floor` a draw is the Levy clock, so Gamma_t >= floor * Gamma_levy every round. Otherwise
+    it is the square of a step size from a log grid, picked with weights pi_k r_k: pi is the Levy clock's own law on
+    the grid, so the clock starts out as Levy, and r_k is the discounted mean reward of queries of step size k: 1 per
+    new R_sep group, or under adapt_signal="distance" the new group's distance to the nearest earlier one / R_sep, shrunk towards the pooled rate by one round of pseudo-queries. A draw is credited to the grid step nearest its realised step
+    size, whichever branch drew it.
+    """
+
+    def __init__(self, s: float, cfg: ABEConfig, device: torch.device):
+        """Starts the clock at the Levy law.
+
+        :param s: Base scale sqrt(step_size * disperse_time).
+        :param cfg: Config with the adapt_* fields and reference_alpha.
+        :param device: Device of the draws.
+        """
+        self.s, self.cfg, self.device = s, cfg, device
+        self.grid = torch.logspace(math.log10(s / 4), math.log10(cfg.max_jump), cfg.adapt_bins, device=device)
+        counts = torch.bincount(self.bin(self.levy(200_000)), minlength=cfg.adapt_bins).float()
+        self.prior = (counts + 1) / (counts + 1).sum()
+        self.weights = self.prior.clone()
+        self.queries = torch.zeros(cfg.adapt_bins, device=device)
+        self.found = torch.zeros(cfg.adapt_bins, device=device)
+        self.last: Optional[torch.Tensor] = None
+
+    def levy(self, n: int) -> torch.Tensor:
+        """:return: n draws of the Levy clock."""
+        return self.s**2 * positive_stable(self.cfg.reference_alpha / 2, n, self.device)
+
+    def bin(self, var: torch.Tensor) -> torch.Tensor:
+        """:return: Index of the grid step nearest, in log, to each step size sqrt(var)."""
+        return (0.5 * var.clamp(min=1e-30).log()[:, None] - self.grid.log()[None]).abs().argmin(1)
+
+    def sample(self, n: int) -> torch.Tensor:
+        """Draws n clocks and keeps them in `last`, so queries can be credited to their step size.
+
+        :param n: Number of clocks.
+        :return: Variances of shape (n,).
+        """
+        var = self.grid[torch.multinomial(self.weights, n, replacement=True)] ** 2
+        floor = torch.rand(n, device=self.device) < self.cfg.adapt_floor
+        self.last = torch.where(floor, self.levy(n), var)
+        return self.last
+
+    def update(self, var: torch.Tensor, opened: torch.Tensor):
+        """Credits one round of queries and reweights the grid.
+
+        :param var: Clocks of the queried particles.
+        :param opened: Reward of each query: 1 or its distance / R_sep if it opened a new group, else 0.
+        """
+        k = self.bin(var.to(self.device))
+        self.queries = self.cfg.adapt_decay * self.queries + torch.bincount(k, minlength=len(self.grid)).float()
+        self.found = self.cfg.adapt_decay * self.found + torch.bincount(
+            k, weights=opened.float().to(self.device), minlength=len(self.grid))
+        pooled = self.found.sum() / self.queries.sum().clamp(min=1e-12)
+        if pooled <= 0:
+            return
+
+        # One round of pseudo-queries at the pooled rate, so a single discovery moves a step size by ~2x, not ~10x
+        rate = (self.found + self.cfg.query_budget * pooled) / (self.queries + self.cfg.query_budget)
+        self.weights = self.prior * rate / (self.prior * rate).sum()
+
+    def step(self) -> float:
+        """:return: Geometric mean of the grid step size under the current weights."""
+        return (self.weights * self.grid.log()).sum().exp().item()
+
+
 def sample_reference(
     n: int,
     d: int,
@@ -867,6 +1153,7 @@ def sample_reference(
     cfg: ABEConfig,
     device: torch.device,
     reference: Optional[str] = None,
+    adaptive: Optional[AdaptiveClock] = None,
 ) -> torch.Tensor:
     """Samples displacements under Gamma, capped at max_jump in norm.
 
@@ -876,10 +1163,11 @@ def sample_reference(
     :param cfg: Config with the reference's parameters.
     :param device: Device of the output.
     :param reference: Overrides cfg.reference.
+    :param adaptive: Clock of "adaptive".
     :return: Displacements of shape (n, d).
     """
     # gaussian: s G; student: s G / sqrt(chi2 / df); levy: sqrt(A) s G, A positive (alpha/2)-stable;
-    # poisson: s G plus N ~ Poisson(jump_rate tau) Gaussian jumps of std jump_scale
+    # poisson: s G plus N ~ Poisson(jump_rate tau) Gaussian jumps of std jump_scale; adaptive: sqrt(A) G, A learned
     reference = reference or cfg.reference
     g = torch.randn(n, d, device=device)
 
@@ -893,6 +1181,8 @@ def sample_reference(
     elif reference == "poisson":
         num_jumps = torch.poisson(torch.full((n, 1), cfg.jump_rate * cfg.disperse_time, device=device))
         disp = s * g + cfg.jump_scale * torch.sqrt(num_jumps) * torch.randn(n, d, device=device)
+    elif reference == "adaptive":
+        disp = torch.sqrt(adaptive.sample(n)).unsqueeze(1) * g
     else:
         raise ValueError(f"unknown reference {reference}")
 
@@ -906,6 +1196,7 @@ def sample_clock(
     cfg: ABEConfig,
     device: torch.device,
     reference: Optional[str] = None,
+    adaptive: Optional[AdaptiveClock] = None,
 ) -> torch.Tensor:
     """Samples the random variance of each `sample_reference` displacement, for setups with their own geometry.
 
@@ -914,6 +1205,7 @@ def sample_clock(
     :param cfg: Config with the reference's parameters.
     :param device: Device of the output.
     :param reference: Overrides cfg.reference.
+    :param adaptive: Clock of "adaptive".
     :return: Variances of shape (n,); max_jump is not applied.
     """
     reference = reference or cfg.reference
@@ -927,6 +1219,8 @@ def sample_clock(
     if reference == "poisson":
         num_jumps = torch.poisson(torch.full((n,), cfg.jump_rate * cfg.disperse_time, device=device))
         return s**2 + cfg.jump_scale**2 * num_jumps
+    if reference == "adaptive":
+        return adaptive.sample(n)
     raise ValueError(f"unknown reference {reference}")
 
 
@@ -1035,7 +1329,7 @@ def add_abe_args(parser: argparse.ArgumentParser):
     # Dispersal kernel Gamma
     parser.add_argument("--abe_step_size", type=float, default=defaults.step_size, help="eps")
     parser.add_argument("--abe_disperse_time", type=float, default=defaults.disperse_time, help="tau")
-    parser.add_argument("--abe_reference", type=str, choices=["gaussian", "student", "levy", "poisson", "ctmc"], default=defaults.reference,
+    parser.add_argument("--abe_reference", type=str, choices=["gaussian", "student", "levy", "poisson", "adaptive", "ctmc"], default=defaults.reference,
                         help="Gamma; 'ctmc' jumps the problem's categorical fields, e.g., atoms and bonds")
     parser.add_argument("--abe_reference_df", type=float, default=defaults.reference_df)
     parser.add_argument("--abe_reference_alpha", type=float, default=defaults.reference_alpha)
@@ -1043,6 +1337,12 @@ def add_abe_args(parser: argparse.ArgumentParser):
     parser.add_argument("--abe_jump_rate", type=float, default=defaults.jump_rate)
     parser.add_argument("--abe_jump_scale", type=float, default=defaults.jump_scale)
     parser.add_argument("--abe_max_jump", type=float, default=defaults.max_jump)
+    parser.add_argument("--abe_adapt_bins", type=int, default=defaults.adapt_bins, help="Step sizes of 'adaptive'")
+    parser.add_argument("--abe_adapt_floor", type=float, default=defaults.adapt_floor, help="Levy mass of 'adaptive'")
+    parser.add_argument("--abe_adapt_decay", type=float, default=defaults.adapt_decay,
+                        help="Per-round discount of the discovery counts of 'adaptive'")
+    parser.add_argument("--abe_adapt_signal", type=str, choices=["groups", "distance"], default=defaults.adapt_signal,
+                        help="What a new group is worth to 'adaptive': 1, or its distance to the nearest group / R_sep")
     parser.add_argument("--abe_ctmc_clock", type=str, choices=list(CLOCKS), default=defaults.ctmc_clock,
                         help="Clock of the CTMC reference; reuses --abe_reference_alpha/_df and --abe_jump_rate/_scale")
     parser.add_argument("--abe_ctmc_topology", type=str, choices=["none", "heat"], default=defaults.ctmc_topology,
@@ -1061,6 +1361,15 @@ def add_abe_args(parser: argparse.ArgumentParser):
     parser.add_argument("--abe_tilt", type=float, default=defaults.tilt, help="beta_t")
     parser.add_argument("--abe_cost_weight", type=float, default=defaults.cost_weight, help="alpha_t")
     parser.add_argument("--abe_cost_lambda", type=float, default=defaults.cost_lambda, help="lambda in psi_t")
+    parser.add_argument("--abe_cost_scale", type=str, choices=["margin", "probability", "calibrated"],
+                        default=defaults.cost_scale,
+                        help="Units of psi_t: 'margin' is (mu_hat + lambda sigma)_-, 'probability' is the "
+                             "posterior probability of invalidity, 'calibrated' is a Platt fit of p(invalid) "
+                             "that does not assume the boundary sits at mu_hat = 0")
+    parser.add_argument("--abe_explore_weight", type=float, default=defaults.explore_weight,
+                        help="Weight of sigma_t in the score; sigma predicts INVALID on molecules (AUC 0.44)")
+    parser.add_argument("--abe_calib_min", type=int, default=defaults.calib_min,
+                        help="Queries before 'calibrated' trusts its Platt fit")
     parser.add_argument("--abe_ess_min", type=float, default=defaults.ess_min, help="As a fraction of the pool size")
     parser.add_argument("--abe_query_budget", type=int, default=defaults.query_budget, help="B")
     parser.add_argument("--abe_exclusion_radius", type=float, default=defaults.exclusion_radius, help="delta")

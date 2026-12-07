@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 import dgl
 from rdkit import Chem, RDLogger
-from rdkit.Chem import Draw, AllChem, Crippen, QED, rdFingerprintGenerator
+from rdkit.Chem import Draw, AllChem, Crippen, QED, rdFingerprintGenerator, rdMolDescriptors
 from flowmol.data_processing.utils import build_edge_idxs
 from flowmol.analysis.molecule_builder import SampledMolecule, bond_type_to_idx
 from diffusiongym import  BaseModel, Environment
@@ -35,12 +35,29 @@ NUM_CHARGES = 6      # formal charges -2..3, as in `_mols_to_graph`
 NUM_BOND_TYPES = 5   # the classes of flowmol's `bond_type_to_idx`, "no bond" included
 MORGAN = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=FINGERPRINT_SIZE)
 
+# Extra predicates a design must satisfy on top of being a well-formed molecule. "valid" reproduces the
+# original behaviour. The rest exist because validity is near-saturated on QM9 (the pretrained model is at
+# 96.9%), so it leaves no headroom for exploration to show in; the hit rates below were measured on 122
+# pretrained samples. QED and ring count anticorrelate on QM9 (-0.33), so the conjunction is a genuinely
+# competing pair of objectives rather than a single harder one. Do not add a QED > 0.6 target: QM9's
+# ten-heavy-atom ceiling puts the observed maximum at 0.584, so it is unreachable by construction.
+TARGETS: dict[str, tuple[Callable[[Chem.Mol], bool], str]] = {
+    "valid": (lambda m: True, "well-formed only (96.9% of pretrained samples)"),
+    "qed05": (lambda m: QED.qed(m) > 0.5, "QED > 0.5 (23.0%)"),
+    "rings3": (lambda m: rdMolDescriptors.CalcNumRings(m) >= 3, "at least 3 rings (22.1%)"),
+    "qed05_rings2": (lambda m: QED.qed(m) > 0.5 and rdMolDescriptors.CalcNumRings(m) >= 2,
+                     "QED > 0.5 and at least 2 rings (3.3%)"),
+}
+
 
 class MoleculeProblemSetup(ProblemSetup[DDGraph]):
     def __init__(self, dataset: str, args: dict, device: Optional[torch.device] = None):
         RDLogger.DisableLog("rdApp.*")  # type: ignore
 
         self.geometry_opt: str = args["mol_geometry_opt"]
+        self.target: str = args.get("mol_target", "valid")
+        if self.target not in TARGETS:
+            raise ValueError(f"Unknown --mol_target {self.target!r}; choose from {sorted(TARGETS)}")
         self.disperse_batch_size: int = args.get("mol_disperse_batch_size", 256)
         self.ctmc_rates = [args.get(f"mol_ctmc_rate_{f}", r) for f, r in (("atom", 0.05), ("charge", 0.02), ("bond", 0.02))]
 
@@ -60,6 +77,9 @@ class MoleculeProblemSetup(ProblemSetup[DDGraph]):
     @classmethod
     def add_args(cls, parser: ArgumentParser):
         parser.add_argument("--mol_geometry_opt", type=str, choices=["none", "mmff", "uff", "gfn2"], default="mmff")
+        parser.add_argument("--mol_target", type=str, choices=sorted(TARGETS), default="valid",
+                            help="Predicate a design must satisfy to count as a hit, on top of being a "
+                                 "well-formed molecule: " + "; ".join(f"{k} = {d}" for k, (_, d) in TARGETS.items()))
         parser.add_argument("--mol_disperse_batch_size", type=int, default=256, help="Molecules regenerated at once by ABE's dispersal")
         parser.add_argument("--mol_ctmc_rate_atom", type=float, default=0.05, help="Jumps per atom type per unit disperse_time of the CTMC reference")
         parser.add_argument("--mol_ctmc_rate_charge", type=float, default=0.02, help="Jumps per formal charge per unit disperse_time of the CTMC reference")
@@ -70,7 +90,24 @@ class MoleculeProblemSetup(ProblemSetup[DDGraph]):
         return self._base_model
 
     def _is_mol_valid(self, mol: Chem.Mol) -> bool:
-        return is_valid(mol) and is_not_fragmented(mol)
+        """:return: Whether `mol` counts as a hit: well-formed, and satisfying `--mol_target`.
+
+        Every caller of the verifier routes through here, so the target applies to ABE's queries, to
+        ActFlow's guided samples and to the `model_valid` eval alike, keeping the three comparable.
+        """
+        if self.target == "valid":
+            return is_valid(mol) and is_not_fragmented(mol)
+
+        # `is_valid` sanitises in place, and a molecule it has touched can no longer be kekulised, so QED
+        # raises on it. Score an untouched copy, or the target silently reads a corrupted molecule.
+        probe = Chem.Mol(mol)
+        if not (is_valid(mol) and is_not_fragmented(mol)):
+            return False
+        try:
+            return TARGETS[self.target][0](probe)
+        except Exception:
+            # A molecule RDKit parses but cannot score (sanitisation edge cases) is not a hit
+            return False
 
     def validity(self, samples: DDGraph, kwargs: dict) -> torch.Tensor:
         valids = torch.ones(len(samples), dtype=torch.bool)

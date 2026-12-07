@@ -4,7 +4,7 @@ queries, and the final coverage-validity trade-off, one figure per terrain.
 Coverage is the share of the valid footprint's grid cells (side --cell) that hold at least one valid model
 sample; validity is the share of model samples that are valid.
 
-    pixi run python -m adm.evaluation.plot_terrain --dir experiments/terrain_v8_cmp
+    pixi run python -m adm.evaluation.terrain.plot --dir experiments/terrain_v8_cmp
 """
 
 from pathlib import Path
@@ -21,7 +21,7 @@ import torch  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.patches import Circle, Rectangle  # noqa: E402
 
-from ..setups.terrain import TERRAINS, Terrain  # noqa: E402
+from ...setups.terrain import TERRAINS, Terrain  # noqa: E402
 
 # Reference palette, light mode: the two contenders take categorical slots 1-2, the baselines recede to grays
 BLUE, ORANGE = "#257de0", "#f47230"
@@ -350,16 +350,29 @@ ABLATIONS = {
 }
 
 
-def plot_ablation(dir: Path, terrains: list[str], seeds: list[int], cell: float, out: Path) -> list[dict]:
-    """Writes the ABE ablation figure: per terrain, target mass and validity against queries and at the end.
+# Surrogate with learned lengthscales against the fixed one
+SURROGATES = {
+    "abe+surf@levy": ("fixed lengthscale 0.1", BLUE, "-", "s"),
+    "abe+surf+gpfit@levy": ("learned lengthscales + noise", ORANGE, "-", "o"),
+}
+
+
+def plot_ablation(dir: Path, terrains: list[str], seeds: list[int], cell: float, out: Path,
+                  arms: dict = ABLATIONS, name: str = "ablation_target_mass",
+                  fig_title: str = "ABE ablations for mass on the target island") -> list[dict]:
+    """Writes an arm-comparison figure: per terrain, target mass and validity against queries and at the end.
 
     :param dir: Sweep directory.
     :param terrains: Terrain names, one row each.
     :param seeds: Seeds.
     :param cell: Coverage grid cell side.
     :param out: Output directory.
+    :param arms: Arm -> (label, colour, line style, marker).
+    :param name: File name, without extension.
+    :param fig_title: Figure title.
     :return: Summary rows.
     """
+    ABLATIONS = arms  # noqa: N806
     plt.rcParams.update({"font.family": "sans-serif", "font.size": 9})
     fig, axes = plt.subplots(len(terrains), 4, figsize=(16, 3.3 * len(terrains)), facecolor=SURFACE,
                              constrained_layout=True, gridspec_kw={"width_ratios": [1.3, 1.3, 1, 1]})
@@ -419,10 +432,115 @@ def plot_ablation(dir: Path, terrains: list[str], seeds: list[int], cell: float,
 
     handles, labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="outside lower center", ncol=len(labels), frameon=False, fontsize=8, labelcolor=INK)
-    fig.suptitle(f"ABE ablations for mass on the target island: {len(seeds)} seeds, 1,600 queries", fontsize=10,
-                 color=INK)
+    fig.suptitle(f"{fig_title}: {len(seeds)} seeds, 1,600 queries", fontsize=10, color=INK)
     out.mkdir(parents=True, exist_ok=True)
-    path = out / "ablation_target_mass.png"
+    path = out / f"{name}.png"
+    fig.savefig(path, dpi=170, facecolor=SURFACE, bbox_inches="tight")
+    plt.close(fig)
+    print(f"wrote {path}")
+    return rows
+
+
+# Adaptive reference against the Levy law it starts from and is floored by
+ADAPTIVE = {
+    "abe+surf@levy": ("Lévy Γ", BLUE, "-", "s"),
+    "abe+surf@adaptive": ("adaptive, new groups", ORANGE, "-", "o"),
+    "abe+surf@adaptive_dist": ("adaptive, distance", "#00b894", "-", "D"),
+}
+HEATMAPS = [a for a in ADAPTIVE if "@adaptive" in a]
+
+
+def plot_adaptive(dir: Path, terrains: list[str], seeds: list[int], cell: float, out: Path) -> list[dict]:
+    """Writes the adaptive-reference figure: per terrain, the learned step-size law over rounds, then target mass and
+    validity against queries for the adaptive and Levy references.
+
+    :param dir: Sweep directory.
+    :param terrains: Terrain names, one row each.
+    :param seeds: Seeds.
+    :param cell: Coverage grid cell side.
+    :param out: Output directory.
+    :return: Summary rows.
+    """
+    plt.rcParams.update({"font.family": "sans-serif", "font.size": 9})
+    heat = [a for a in HEATMAPS if any((dir / "results" / f"{t}_{a}_seed{s}.json").exists() for t in terrains for s in seeds)]
+    fig, axes = plt.subplots(len(terrains), len(heat) + 2, figsize=(5 * (len(heat) + 2), 3.4 * len(terrains) + 0.6),
+                             facecolor=SURFACE, constrained_layout=True,
+                             gridspec_kw={"width_ratios": [1.2] * len(heat) + [1, 1]})
+    axes = np.atleast_2d(axes)
+    rows = []
+    mesh = None
+    for r, variant in enumerate(terrains):
+        terrain = build_terrain(variant)
+        scorer = Scorer(terrain, cell)
+        data = {}
+        for arm in ADAPTIVE:
+            cells = [c for s in seeds if (c := load_cell(dir, variant, arm, s)) is not None]
+            if cells:
+                data[arm] = (cells, *curves(cells, scorer))
+
+        *ax_ws, ax_m, ax_v = axes[r]
+        title = TITLES.get(variant, variant)
+        for ax_w, arm in zip(ax_ws, heat):
+            ax_w.set_title(f"{title}: step-size law, {ADAPTIVE[arm][0]}", fontsize=9, color=INK, loc="left")
+            if arm not in data:
+                ax_w.axis("off")
+                continue
+
+            cells = data[arm][0]
+            grid = np.array(cells[0]["adapt_grid"])
+            n = min(len(c["adapt_weights"]) for c in cells)
+            w = np.mean([np.array(c["adapt_weights"][:n]) for c in cells], axis=0)  # rounds x steps
+            w = np.vstack([np.array(cells[0]["adapt_prior"])[None], w])  # round 0 is the Levy start
+            per_round = cells[0]["per_round"]
+            # Cell edges halfway between grid steps in log
+            lg = np.log(grid)
+            edges = np.exp(np.concatenate([[lg[0] - (lg[1] - lg[0]) / 2], (lg[1:] + lg[:-1]) / 2,
+                                           [lg[-1] + (lg[-1] - lg[-2]) / 2]]))
+            x = np.arange(n + 2) * per_round
+            mesh = ax_w.pcolormesh(x, edges, w.T, cmap="Blues", vmin=0, vmax=0.3, shading="flat")
+            ax_w.plot(x[:-1] + per_round / 2, np.exp((w * lg).sum(1)), color=INK, lw=1.6)
+            gap = 2 * (terrain.c - terrain.R)
+            ax_w.axhline(gap, color=ORANGE, ls="--", lw=1.2)
+            ax_w.annotate(f"gap between islands ({gap:g})", (x[-1], gap), xytext=(-4, 4), textcoords="offset points",
+                          ha="right", va="bottom", fontsize=7.5, color=INK)
+            ax_w.set_yscale("log")
+            ax_w.set_xlim(0, x[-1])
+            ax_w.set_ylim(edges[0], edges[-1])
+            ax_w.set_xlabel("Queries")
+            ax_w.set_ylabel("Step size")
+            for side in ("top", "right"):
+                ax_w.spines[side].set_visible(False)
+
+        for ax, key, ylabel in ((ax_m, "target_mass", "Mass on target island (%)"), (ax_v, "validity", "Validity (%)")):
+            style_axis(ax)
+            for arm, (cells, q, m) in data.items():
+                label, color, ls, marker = ADAPTIVE[arm]
+                mu, sd = m[key].mean(0), m[key].std(0)
+                ax.fill_between(q, mu - sd, mu + sd, color=color, alpha=0.12, lw=0)
+                ax.plot(q, mu, color=color, ls=ls, lw=2, marker=marker, ms=4.5, mec=SURFACE, mew=1, label=label)
+            ax.set_xlabel("Queries")
+            ax.set_ylabel(ylabel)
+            ax.set_xlim(left=0)
+        ax_m.set_ylim(bottom=0)
+        lows = [m["validity"].min() for _, _, m in data.values()] or [70.0]
+        ax_v.set_ylim(min(70.0, 10 * np.floor((min(lows) - 5) / 10)), 100.5)
+        ax_m.set_title("Mass on target island", fontsize=9, color=INK, loc="left")
+        ax_v.set_title("Validity", fontsize=9, color=INK, loc="left")
+
+        for arm, (cells, _, m) in data.items():
+            rows.append({"terrain": variant, "arm": arm, "seeds": len(cells),
+                         **{f"{k}_mean": float(v[:, -1].mean()) for k, v in m.items()},
+                         **{f"{k}_std": float(v[:, -1].std()) for k, v in m.items()}})
+
+    if mesh is not None:
+        fig.colorbar(mesh, ax=axes[:, 0].tolist(), location="left", shrink=0.6, label="Weight of step size")
+    handles, labels = axes[0, -2].get_legend_handles_labels()
+    handles += [Line2D([], [], color=INK, lw=1.6)]
+    labels += ["geometric mean step (left)"]
+    fig.legend(handles, labels, loc="outside lower center", ncol=len(labels), frameon=False, fontsize=8, labelcolor=INK)
+    fig.suptitle(f"Adaptive step size vs the Lévy reference: {len(seeds)} seeds, 1,600 queries", fontsize=10, color=INK)
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / ("adaptive_step.png" if len(terrains) > 1 else f"adaptive_step_{terrains[0]}.png")
     fig.savefig(path, dpi=170, facecolor=SURFACE, bbox_inches="tight")
     plt.close(fig)
     print(f"wrote {path}")
@@ -430,7 +548,7 @@ def plot_ablation(dir: Path, terrains: list[str], seeds: list[int], cell: float,
 
 
 def main():
-    """Writes one figure per terrain and a summary table, or with --ablation the ABE ablation figure."""
+    """Writes one figure per terrain and a summary table, or with --ablation / --adaptive that figure instead."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--dir", type=Path, required=True)
     parser.add_argument("--terrains", nargs="+", default=["flat", "bimodal", "mountain_wide"])
@@ -438,12 +556,22 @@ def main():
     parser.add_argument("--cell", type=float, default=0.1, help="Side of the coverage grid cells")
     parser.add_argument("--out", type=Path, default=None, help="Defaults to <dir>/figures")
     parser.add_argument("--ablation", action="store_true", help="Plot the ABE ablations instead")
+    parser.add_argument("--adaptive", action="store_true", help="Plot the adaptive reference against Levy instead")
+    parser.add_argument("--surrogate", action="store_true", help="Plot learned against fixed GP lengthscales instead")
     args = parser.parse_args()
 
     out = args.out or args.dir / "figures"
-    if args.ablation:
-        rows = plot_ablation(args.dir, args.terrains, args.seeds, args.cell, out)
-        (out / "ablation_summary.json").write_text(json.dumps(rows, indent=2))
+    if args.ablation or args.adaptive or args.surrogate:
+        if args.adaptive:
+            plot, name = plot_adaptive, "adaptive"
+        elif args.surrogate:
+            name = "surrogate"
+            plot = lambda *a: plot_ablation(*a, arms=SURROGATES, name="surrogate_lengthscale",  # noqa: E731
+                                            fig_title="ABE with a learned-lengthscale surrogate")
+        else:
+            plot, name = plot_ablation, "ablation"
+        rows = plot(args.dir, args.terrains, args.seeds, args.cell, out)
+        (out / f"{name}_summary.json").write_text(json.dumps(rows, indent=2))
         print(f"\n{'terrain':<14} {'arm':<24} {'seeds':>5} {'target mass':>14} {'target cov':>14} {'validity':>14}")
         for r in rows:
             f = lambda k: f"{r[f'{k}_mean']:6.1f} ± {r[f'{k}_std']:4.1f}"  # noqa: E731
