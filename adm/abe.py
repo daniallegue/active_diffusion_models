@@ -169,6 +169,12 @@ class ABEConfig:
 class ABELoop(ExploreLoop[D]):
     """Active Bridge Expansion on any latent type D; the problem setup supplies representation-specific ops."""
 
+    # ABE has different phases than ActFlow
+    TIMING_HEADS = [
+        "iteration", "eval", "disperse", "select", "query", "visualize", "finetune",
+        "uncertainty_update", "checkpoint",
+    ]
+
     def __init__(self, *args: Any, abe_config: ABEConfig, **kwargs: Any):
         """Sets up the loop.
 
@@ -221,18 +227,76 @@ class ABELoop(ExploreLoop[D]):
         if isinstance(x, DDTensor):
             self.latent_shape = x.data.shape[1:]
 
-        # ABE has different phases than ActFlow, so the timings header is rewritten
-        self.timing_heads = [
-            "iteration", "eval", "disperse", "select", "query", "visualize", "finetune",
-            "uncertainty_update", "checkpoint",
-        ]
-        with open(self.timing_path, "w", newline="") as f:
-            f.write(",".join(self.timing_heads) + "\n")
-
     @property
     def device(self) -> torch.device:
         """:return: Device of the flow model."""
         return self.base_model.device
+
+    # ------------------------------------------------------------------ resuming
+
+    def extra_state(self) -> dict[str, Any]:
+        """Collects what ABE carries between rounds: D^+, the certified set, the trace, and the references.
+
+        :return: A picklable dict for `load_extra_state`.
+        """
+        state: dict[str, Any] = {
+            "surrogate_fitted": self._surrogate_fitted,
+            "trace": self._trace,
+            "pos": self._pos,
+            "pos_feats": self._pos_feats,
+            "pos_group": self._pos_group,
+            "centres": self._centres,
+            "cert": self._cert,
+            "cert_feats": self._cert_feats,
+            "cert_queried": self._cert_queried,
+            "platt": self._platt,
+            "diag_gen": self._diag_gen.get_state(),
+            "ctmc": None,
+            "twist": None,
+            "adaptive": None,
+        }
+        if self.ctmc_reference is not None:
+            ref = self.ctmc_reference
+            state["ctmc"] = {"rates": ref.rates, "pi": [ref.pi[f, :k] for f, k in enumerate(ref.num_classes)]}
+
+        if self.twist is not None:
+            state["twist"] = {"net": self.twist.state_dict(), "opt": self.twist_opt.state_dict()}
+
+        if self.adaptive is not None:
+            a = self.adaptive
+            state["adaptive"] = {k: getattr(a, k) for k in ("grid", "prior", "weights", "queries", "found", "last")}
+
+        return state
+
+    def load_extra_state(self, state: dict[str, Any], progress: dict[str, Any]):
+        """Restores what `extra_state` saved.
+
+        :param state: The saved dict.
+        :param progress: The saved progress; unused, as the batches are restored by the base class.
+        """
+        dev = self.device
+
+        def back(x: Any) -> Any:
+            return None if x is None else x.to(dev)
+
+        self._surrogate_fitted = state["surrogate_fitted"]
+        self._trace = state["trace"]
+        self._pos, self._pos_feats, self._pos_group = back(state["pos"]), back(state["pos_feats"]), state["pos_group"].to(dev)
+        self._centres = back(state["centres"])
+        self._cert, self._cert_feats, self._cert_queried = back(state["cert"]), back(state["cert_feats"]), back(state["cert_queried"])
+        self._platt = state["platt"]
+        self._diag_gen.set_state(state["diag_gen"])
+
+        if state["ctmc"] is not None:
+            self.ctmc_reference = CTMCReference(state["ctmc"]["rates"].tolist(), state["ctmc"]["pi"], dev)
+
+        if state["twist"] is not None and self.twist is not None:
+            self.twist.load_state_dict(state["twist"]["net"])
+            self.twist_opt.load_state_dict(state["twist"]["opt"])
+
+        if state["adaptive"] is not None and self.adaptive is not None:
+            for k, v in state["adaptive"].items():
+                setattr(self.adaptive, k, back(v))
 
     def _flat(self, x: DDTensor) -> torch.Tensor:
         """Flattens tensor latents.
@@ -710,15 +774,34 @@ class ABELoop(ExploreLoop[D]):
         totals = {"query_A": 0, "query_A_cross": 0}
         history: list[dict[str, float]] = []
         adapt_weights: list[list[float]] = []
+        solved = False
+        start = 0
 
-        # D^+_0 <- valid samples of mu_theta_0 (line 1); these do not enter D_0 or the query count
-        init = self.query(self.sample_model(cfg.init_samples))
-        self.add_positives(take(init.latents.to(self.device), init.valids.nonzero().squeeze(1).to(self.device)))
-        init_valid = int(init.valids.sum())
-        self.logger.info(f"D^+_0: {init_valid} of {cfg.init_samples} pretrained samples valid, "
-                         f"{len(self._centres) if self._centres is not None else 0} groups")
+        if self.config.resume:
+            start, progress = self.load_state()
+            batches = progress["batches"]
+            total_samples = progress["total_samples"]
+            total_valid_samples = progress["total_valid_samples"]
+            samples_to_solve = progress["samples_to_solve"]
+            samples_to_solve_clean = progress["samples_to_solve_clean"]
+            totals = progress["totals"]
+            history = progress["history"]
+            adapt_weights = progress["adapt_weights"]
+            init_valid = progress["init_valid"]
+        else:
+            # D^+_0 <- valid samples of mu_theta_0 (line 1); these do not enter D_0 or the query count
+            init = self.query(self.sample_model(cfg.init_samples))
+            self.add_positives(take(init.latents.to(self.device), init.valids.nonzero().squeeze(1).to(self.device)))
+            init_valid = int(init.valids.sum())
+            self.logger.info(f"D^+_0: {init_valid} of {cfg.init_samples} pretrained samples valid, "
+                             f"{len(self._centres) if self._centres is not None else 0} groups")
 
-        for i in range(num_iterations):
+        # Last finished iteration; a run that was already solved when stopped has nothing left to do
+        i = start - 1
+        if samples_to_solve is not None and self.config.stop_when_solved:
+            start = num_iterations
+
+        for i in range(start, num_iterations):
             with self._timer("eval"):
                 metrics = {}
                 if i % self.config.eval_every == 0:
@@ -840,7 +923,19 @@ class ABELoop(ExploreLoop[D]):
             with self._timer("checkpoint"):
                 self.save_checkpoint(i)
                 torch.save(self._trace, self.config.folder / "queries.pt")
+                self.save_state(i, {
+                    "batches": batches,
+                    "total_samples": total_samples,
+                    "total_valid_samples": total_valid_samples,
+                    "samples_to_solve": samples_to_solve,
+                    "samples_to_solve_clean": samples_to_solve_clean,
+                    "totals": totals,
+                    "history": history,
+                    "adapt_weights": adapt_weights,
+                    "init_valid": init_valid,
+                })
 
+            self.log_iteration(i, metrics)
             self._flush_timings(i)
 
             if solved and self.config.stop_when_solved:
@@ -875,6 +970,8 @@ class ABELoop(ExploreLoop[D]):
                 "rounds": history,
             })
 
+        self.tracker.summary(summary)
+        self.tracker.finish()
         return summary
 
     @torch.no_grad()

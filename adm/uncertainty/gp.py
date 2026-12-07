@@ -57,6 +57,23 @@ class GPUncertaintyEstimator(UncertaintyEstimator[D]):
             self.fit_hyperparameters(steps, self.args.get("gp_fit_lr", 0.05), fit_noise,
                                      self.args.get("gp_fit_outputscale", False))
 
+    def state_dict(self) -> dict:
+        # The training features are saved rather than recomputed: flow features are drawn with fresh noise
+        # on every call, so recomputing them would resume on a different (if equivalent) surrogate
+        return {
+            "model": self.model.state_dict(),
+            "likelihood": self.likelihood.state_dict(),
+            "train_x": self.model.train_inputs[0].detach().cpu() if self.model.train_inputs is not None else None,
+            "train_y": self.model.train_targets.detach().cpu() if self.model.train_targets is not None else None,
+        }
+
+    def load_state_dict(self, state: dict):
+        if state["train_x"] is not None:
+            self.model.set_train_data(state["train_x"].to(self.device), state["train_y"].to(self.device), strict=False)
+
+        self.model.load_state_dict(state["model"])
+        self.likelihood.load_state_dict(state["likelihood"])
+
     def fit_hyperparameters(self, steps: int, lr: float, fit_noise: bool = False, fit_outputscale: bool = False):
         """Maximises the marginal likelihood over the kernel, and optionally the noise, warm-started.
 

@@ -14,6 +14,12 @@ class EnsembleUncertaintyEstimator(UncertaintyEstimator[D]):
     def _init_estimator(self):
         self._construct_models()
 
+    def state_dict(self) -> dict:
+        return {"models": self.models.state_dict()}
+
+    def load_state_dict(self, state: dict):
+        self.models.load_state_dict(state["models"])
+
     def _construct_models(self):
         # 5 models in the ensemble
         self.models = nn.ModuleList([

@@ -1,6 +1,10 @@
 from typing import Generic, Literal, Any
 from dataclasses import dataclass
 from contextlib import contextmanager
+from typing import Optional
+import dataclasses
+import os
+import random
 
 import numpy as np
 import torch
@@ -19,6 +23,7 @@ from .uncertainty import (UncertaintyEstimator, FlowFeatureExtractor, DistanceFe
                           uncertainty_estimators)
 from .setups import setups as problem_setups
 from .setups.problem_setup import ProblemSetup
+from .tracking import Tracker, add_tracking_args
 from .utils import write_video, filter_out_invalids, Batch, serialize_args, setup_logger
 
 
@@ -51,6 +56,7 @@ class ExploreConfig:
 
     # Checkpointing
     ckpt_every: int = 100
+    resume: bool = False             # set by build_loop once a saved state was found; see ExploreLoop.load_state
 
     # Sampling and evaluation
     eval_samples: int = 0
@@ -98,7 +104,34 @@ class ExploreConfig:
         return ExploreConfig(**clean_kwargs)
 
 
+STATE_FILE = "state.pt"
+
+
+def to_cpu(obj: Any) -> Any:
+    """Moves every tensor, and every latent or batch, inside nested containers to the CPU.
+
+    :param obj: Tensor, latent, Batch, or dicts / lists / tuples of them; anything else is returned as is.
+    :return: The same structure on the CPU.
+    """
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu()
+
+    if isinstance(obj, dict):
+        return {k: to_cpu(v) for k, v in obj.items()}
+
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(to_cpu(v) for v in obj)
+
+    if hasattr(obj, "to") and not isinstance(obj, (type, str)):
+        return obj.to("cpu")
+
+    return obj
+
+
 class ExploreLoop(Generic[D]):
+    # Columns of timings.csv; subclasses with other phases override this
+    TIMING_HEADS = ["iteration", "eval", "sampling", "visualize", "finetune", "uncertainty_update", "checkpoint"]
+
     def __init__(
         self,
         problem_setup: ProblemSetup[D],
@@ -106,10 +139,13 @@ class ExploreLoop(Generic[D]):
         reward: Reward,
         config: ExploreConfig,
         logger: logging.Logger,
+        tracker: Optional[Tracker] = None,
     ):
         self.problem = problem_setup
         self.config = config
         self.logger = logger
+        self.tracker = tracker if tracker is not None else Tracker(None, logger)
+        self._eval_keys: set[str] = set()
 
         env = construct_env(
             problem_setup.base_model,
@@ -126,11 +162,12 @@ class ExploreLoop(Generic[D]):
 
         self._timings = {}
 
-        # Create file and write headers
-        self.timing_heads = ["iteration", "eval", "sampling", "visualize", "finetune", "uncertainty_update", "checkpoint"]
+        # A resumed run appends to the timings of the run it continues
+        self.timing_heads = list(self.TIMING_HEADS)
         self.timing_path = self.config.folder / "timings.csv"
-        with open(self.timing_path, "w", newline="") as f:
-            csv.writer(f).writerow(self.timing_heads)
+        if not (self.config.resume and self.timing_path.exists()):
+            with open(self.timing_path, "w", newline="") as f:
+                csv.writer(f).writerow(self.timing_heads)
 
     @contextmanager
     def _timer(self, name: str):
@@ -141,6 +178,7 @@ class ExploreLoop(Generic[D]):
 
     def _flush_timings(self, iteration: int):
         """Writes the stored timings to the CSV file."""
+        self.tracker.log({f"time/{k}": v for k, v in self._timings.items()}, iteration)
         row = [iteration] + [self._timings.get(head, 0.0) for head in self.timing_heads[1:]]
         with open(self.timing_path, "a", newline="") as f:
             csv.writer(f).writerow(row)
@@ -217,6 +255,95 @@ class ExploreLoop(Generic[D]):
         if self.config.ckpt_every > 0 and iteration % self.config.ckpt_every == 0:
             torch.save(state_dict, ckpt_dir / f"ckpt_{iteration}.pt")
 
+    # ------------------------------------------------------------------ resuming
+
+    @property
+    def state_path(self) -> Path:
+        """:return: File the resumable state is written to."""
+        return self.config.folder / "checkpoints" / STATE_FILE
+
+    def extra_state(self) -> dict[str, Any]:
+        """Loop state beyond the model, the progress counters and the uncertainty estimator; subclasses extend this.
+
+        :return: A picklable dict, restored by `load_extra_state`.
+        """
+        return {}
+
+    def load_extra_state(self, state: dict[str, Any], progress: dict[str, Any]):
+        """Restores what `extra_state` returned.
+
+        :param state: The saved dict.
+        :param progress: The saved progress, as passed to `save_state`.
+        """
+        pass
+
+    def save_state(self, iteration: int, progress: dict[str, Any]):
+        """Writes everything needed to continue after `iteration`, atomically, to checkpoints/state.pt.
+
+        :param iteration: The iteration that just finished.
+        :param progress: The loop's running variables (batches, counters, ...), restored as is by `load_state`.
+        """
+        state = {
+            "iteration": iteration,
+            "model": self.base_model.state_dict(),
+            "model_training": self.base_model.training,  # a fresh model is in train mode, a fine-tuned one in eval
+            "uncertainty": self.uncertainty.state_dict(),
+            "progress": progress,
+            "extra": self.extra_state(),
+            "rng": {
+                "torch": torch.get_rng_state(),
+                "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                "numpy": np.random.get_state(),
+                "python": random.getstate(),
+            },
+        }
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_path.with_suffix(".tmp")
+        torch.save(to_cpu(state), tmp)
+        os.replace(tmp, self.state_path)  # a crash mid-write leaves the previous state intact
+
+    def load_state(self) -> tuple[int, dict[str, Any]]:
+        """Restores the model, the uncertainty estimator, the random streams and the loop state from state.pt.
+
+        :return: The first iteration still to run, and the progress saved by `save_state`.
+        """
+        state = torch.load(self.state_path, map_location="cpu", weights_only=False)
+        iteration, progress = state["iteration"], state["progress"]
+
+        self.base_model.load_state_dict(state["model"])
+        self.base_model.train(state["model_training"])
+        self.load_extra_state(state["extra"], progress)
+        self.uncertainty.load_state_dict(state["uncertainty"])
+
+        rng = state["rng"]
+        torch.set_rng_state(rng["torch"])
+        if rng["cuda"] is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all(rng["cuda"])
+
+        np.random.set_state(rng["numpy"])
+        random.setstate(rng["python"])
+
+        # Rows of iterations that ran after the last saved state are redone, so they are dropped
+        if self.timing_path.exists():
+            with open(self.timing_path, newline="") as f:
+                rows = list(csv.reader(f))
+
+            keep = [rows[0]] + [r for r in rows[1:] if r and int(r[0]) <= iteration]
+            with open(self.timing_path, "w", newline="") as f:
+                csv.writer(f).writerows(keep)
+
+        self.logger.info(f"resumed from {self.state_path}: iteration {iteration} was the last finished, "
+                         f"continuing at {iteration + 1}")
+        return iteration + 1, progress
+
+    def log_iteration(self, iteration: int, metrics: dict[str, float]):
+        """Sends an iteration's metrics to wandb; the evaluation ones were already sent by `eval_model`.
+
+        :param iteration: The iteration.
+        :param metrics: Metrics of the iteration, evaluation ones included.
+        """
+        self.tracker.log({f"train/{k}": v for k, v in metrics.items() if k not in self._eval_keys}, iteration)
+
     def visualize_iter(self, batch: Batch[D], iteration: int):
         # Visualizing an iteration is problem-dependent
         fig = self.problem.visualize_sample(self.env, self.uncertainty, batch)
@@ -227,6 +354,9 @@ class ExploreLoop(Generic[D]):
         fig_path = directory / f"{iteration:04d}.png"
         fig.savefig(fig_path, dpi=300)
         plt.close(fig)
+
+        if self.config.eval_every > 0 and iteration % self.config.eval_every == 0:
+            self.tracker.log_image("frame", fig_path, iteration)
 
     @torch.no_grad()
     def eval_model(self, iteration: int) -> dict[str, float]:
@@ -253,6 +383,8 @@ class ExploreLoop(Generic[D]):
         with open(directory / "metrics.yaml", "w") as f:
             yaml.dump(metrics, f)
 
+        self._eval_keys = set(metrics)
+        self.tracker.log({f"eval/{k}": v for k, v in metrics.items()}, iteration)
         return metrics
 
     def explore_loop(self, num_iterations: int, samples_per_iter: int) -> dict[str, Any]:
@@ -261,8 +393,22 @@ class ExploreLoop(Generic[D]):
         total_samples = 0
         total_valid_samples = 0
         samples_to_solve = None
+        start = 0
+        solved = False
 
-        for i in range(num_iterations):
+        if self.config.resume:
+            start, progress = self.load_state()
+            batches = progress["batches"]
+            total_samples = progress["total_samples"]
+            total_valid_samples = progress["total_valid_samples"]
+            samples_to_solve = progress["samples_to_solve"]
+
+        # Last finished iteration; a run that was already solved when stopped has nothing left to do
+        i = start - 1
+        if samples_to_solve is not None and self.config.stop_when_solved:
+            start = num_iterations
+
+        for i in range(start, num_iterations):
             # Evaluate current model state
             with self._timer("eval"):
                 metrics = {}
@@ -318,9 +464,17 @@ class ExploreLoop(Generic[D]):
                 if not self.config.no_uncertainty:
                     self.update_uncertainty_estimator(batches)
 
-            # Save checkpoint
+            # Save checkpoint; the state is written last, so it always describes a fully finished iteration
             with self._timer("checkpoint"):
                 self.save_checkpoint(i)
+                self.save_state(i, {
+                    "batches": batches,
+                    "total_samples": total_samples,
+                    "total_valid_samples": total_valid_samples,
+                    "samples_to_solve": samples_to_solve,
+                })
+
+            self.log_iteration(i, metrics)
 
             # Write timings to CSV
             self._flush_timings(i)
@@ -335,13 +489,16 @@ class ExploreLoop(Generic[D]):
             fps=self.config.video_fps,
         )
 
-        return {
+        summary = {
             "iterations": i + 1,
             "num_samples": total_samples,
             "num_valid_samples": total_valid_samples,
             "solved": samples_to_solve is not None,
             "samples_to_solve": samples_to_solve,
         }
+        self.tracker.summary(summary)
+        self.tracker.finish()
+        return summary
 
 
 def setup_and_run(args: argparse.Namespace, reward: Reward, mean_weight: float):
@@ -373,6 +530,21 @@ def build_loop(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     config = ExploreConfig.construct_from_args(args)
+
+    # --resume continues from the saved state if there is one, so one job script serves the first
+    # submission and every resubmission after a timeout
+    state_path = config.folder / "checkpoints" / STATE_FILE
+    resume = bool(args.resume) and state_path.exists()
+    if state_path.exists() and not (args.resume or args.overwrite):
+        raise SystemExit(
+            f"{state_path} exists: pass --resume to continue that run, or --overwrite to start over "
+            "(which replaces its checkpoints)"
+        )
+
+    if args.overwrite and not resume:
+        state_path.unlink(missing_ok=True)
+
+    config = dataclasses.replace(config, resume=resume)
     problem_setup = problem_setups[args.problem_setup](vars(args), device=device)
 
     # Construct feature extractor for uncertainty quantification
@@ -405,15 +577,32 @@ def build_loop(
         args=vars(args),
     )
 
-    # Save arguments
-    with open(config.folder / "args.yaml", "w") as f:
-        yaml.safe_dump(serialize_args(args), f)
-
     # Set up logging
     logger = setup_logger(config.folder, args.verbose)
-    logger.info("starting...")
+    logger.info("resuming..." if resume else "starting...")
+    if args.resume and not resume:
+        logger.info(f"--resume given but there is no {state_path}; starting from scratch")
 
-    return loop_cls(problem_setup=problem_setup, uncertainty=uncertainty, reward=reward, config=config, logger=logger, **loop_kwargs)
+    # Save arguments; a resumed run keeps the original ones and reports what differs
+    args_path = config.folder / "args.yaml"
+    new_args = serialize_args(args)
+    if resume and args_path.exists():
+        with open(args_path) as f:
+            old_args = yaml.safe_load(f) or {}
+
+        ignore = {"resume", "overwrite", "num_iters", "wandb", "wandb_mode", "verbose"}
+        changed = {k: (old_args.get(k), v) for k, v in new_args.items() if k not in ignore and old_args.get(k) != v}
+        if changed:
+            logger.warning("arguments differ from the run being resumed (old -> new): "
+                           + ", ".join(f"{k}: {a} -> {b}" for k, (a, b) in changed.items()))
+    else:
+        with open(args_path, "w") as f:
+            yaml.safe_dump(new_args, f)
+
+    tracker = Tracker.create(args, config.folder, resume, logger)
+
+    return loop_cls(problem_setup=problem_setup, uncertainty=uncertainty, reward=reward, config=config, logger=logger,
+                    tracker=tracker, **loop_kwargs)
 
 
 def build_parser(add_extra_args):
@@ -483,3 +672,6 @@ def add_global_args(parser):
     parser.add_argument("--video_fps", type=int, default=4)
     parser.add_argument("--no_visualize", action="store_true")
     parser.add_argument("--stop_when_solved", action="store_true")
+
+    # Weights & Biases and resuming
+    add_tracking_args(parser)

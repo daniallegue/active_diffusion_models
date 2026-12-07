@@ -198,6 +198,26 @@ class UncertaintyEstimator(Reward[D]):
         """
         pass
 
+    def state_dict(self) -> dict[str, Any]:
+        """Everything needed to resume: the fitted parameters and the data they were fitted on.
+
+        Returns
+        -------
+        dict[str, Any]
+            Picklable state, restored by `load_state_dict`.
+        """
+        return {}
+
+    def load_state_dict(self, state: dict[str, Any]):
+        """Restores what `state_dict` returned, in place of calling `set_data` again.
+
+        Parameters
+        ----------
+        state : dict[str, Any]
+            The saved state.
+        """
+        pass
+
     def _get_feats(self, latent: D, **kwargs: Any) -> torch.Tensor:
         latent = latent.to(self.device)
         kwargs = dict_to_device(kwargs, self.device)

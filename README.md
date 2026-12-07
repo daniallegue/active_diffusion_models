@@ -81,6 +81,28 @@ Here we use an ensemble defined over the input space of score network activation
  * `--ft_weight_decay`: This option specifies the weight decay of AdamW when fine-tuning on new samples. **Recommended**: If you use LoRA (e.g., Stable Diffusion), set this fairly high at around `1e-1` or `1e-2`. Otherwise, do not use this, as you will only drift further from the pre-trained weights then.
  * `--ft_min_dataset_size`: This option specifies the minimum dataset size before starting fine-tuning. In other words, it specifies how many samples we take from the prior before starting the expansion process. Setting it to a higher value could lead to less mode forgetting. **Recommended**: Start from `1024` and try higher values if you see mode forgetting.
 
+### Logging to Weights & Biases
+
+Add `--wandb` to any run (`adm.abe`, `adm.task_agnostic`, `adm.task_directed`) to log to [Weights & Biases](https://wandb.ai). The run name defaults to the experiment folder's name.
+
+ * `--wandb_project`, `--wandb_entity` (default to `$WANDB_PROJECT` / `$WANDB_ENTITY`; see `.env.example` for these and `WANDB_API_KEY`), `--wandb_name`, `--wandb_group`, `--wandb_tags`: Where the run goes.
+ * `--wandb_mode`: `online` (default), `offline` for nodes without internet (sync later with `wandb sync <dir>/wandb/offline-run-*`), or `disabled`.
+
+What is logged, against `iteration` on the x-axis: the evaluation metrics (`eval/*`, every `--eval_every` iterations), every per-iteration metric that the log line prints (`train/*`), the phase timings (`time/*`), a visualization frame at evaluation iterations, the config, and the run summary. If wandb cannot start (e.g., no network), a warning is printed and the run continues without it.
+
+### Resuming a run
+
+Every iteration writes `<dir>/checkpoints/state.pt` (atomically, so a kill mid-write is safe). It holds the model, the uncertainty estimator (for the GP, its fitted parameters and data), all collected batches, ABE's verified set / certified set / query trace / CTMC reference / twist, the random number generators, and the running counters. To continue a stopped or timed-out run, rerun the exact same command with `--resume`:
+```bash
+pixi run python -m adm.abe qm9 gp --dir <experiment_dir> --num_iters 1000 ... --resume
+```
+ * `--num_iters` is the total, so resuming a run stopped at iteration 50 with `--num_iters 1000` runs iterations 51 to 1000, and raising it extends a finished run.
+ * `--resume` on a folder without a state simply starts from scratch, so one job script serves the first submission and every resubmission.
+ * Without `--resume`, a folder that already holds a `state.pt` is refused instead of overwritten; pass `--overwrite` to start over.
+ * The wandb run id is stored in `<dir>/wandb_id.txt`, so a resumed run continues the same wandb run.
+ * Only the latest state is kept. The numbered `ckpt_<i>.pt` are model weights only (for evaluation), not resumable.
+ * Resuming reproduces the uninterrupted run up to floating-point noise (checked on toy and QM9 ABE and on ActFlow). Changing hyperparameters on resume works but is logged as a warning, as the run is then no longer the one that was stopped.
+
 ### Evaluation
 
 To evaluate the final model, you can run (make sure to set `--ckpt base_model.pt` to use the expanded model instead of the pre-trained model):
