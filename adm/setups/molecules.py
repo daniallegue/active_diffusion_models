@@ -6,7 +6,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import dgl
-from rdkit import Chem, RDLogger
+from rdkit import Chem, DataStructs, RDLogger
 from rdkit.Chem import Draw, AllChem, Crippen, QED, rdFingerprintGenerator, rdMolDescriptors
 from flowmol.data_processing.utils import build_edge_idxs
 from flowmol.analysis.molecule_builder import SampledMolecule, bond_type_to_idx
@@ -33,6 +33,7 @@ from adm.utils import Batch
 FINGERPRINT_SIZE = 2048
 NUM_CHARGES = 6      # formal charges -2..3, as in `_mols_to_graph`
 NUM_BOND_TYPES = 5   # the classes of flowmol's `bond_type_to_idx`, "no bond" included
+COVERAGE_TANIMOTO = 0.85  # ActFlow's QM9 coverage radius
 MORGAN = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=FINGERPRINT_SIZE)
 
 # Extra predicates a design must satisfy on top of being a well-formed molecule. "valid" reproduces the
@@ -517,7 +518,30 @@ class MoleculeProblemSetup(ProblemSetup[DDGraph]):
         D = 1 - K
         avg_pairwise_dist = D.sum() / (n * (n - 1))
 
-        return { "vendi": float(vendi_score), "avg_pairwise_dist": float(avg_pairwise_dist) }
+        return {
+            "vendi": float(vendi_score),
+            "avg_pairwise_dist": float(avg_pairwise_dist),
+            "coverage_tanimoto": float(self.tanimoto_coverage(mols)),
+        }
+
+    @staticmethod
+    def tanimoto_coverage(mols: list[Chem.Mol], threshold: float = COVERAGE_TANIMOTO) -> int:
+        """Counts clusters by greedy sphere exclusion, as in ActFlow's QM9 appendix (H.3).
+
+        A molecule opens a new cluster when its Tanimoto similarity (Morgan, radius 2, 2048 bits) to every
+        earlier centre is below `threshold`.
+
+        :param mols: Valid molecules of one evaluation batch.
+        :param threshold: Similarity at or above which a molecule falls in an existing cluster.
+        :return: Number of clusters.
+        """
+        centres: list = []
+        for mol in mols:
+            fp = MORGAN.GetFingerprint(mol)
+            if not centres or max(DataStructs.BulkTanimotoSimilarity(fp, centres)) < threshold:
+                centres.append(fp)
+
+        return len(centres)
 
     def compute_sample_metrics(self, samples: DDGraph, kwargs: dict) -> list[dict[str, Any]]:
         # In case these were not loaded from file, we need to relax geometry

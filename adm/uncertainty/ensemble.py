@@ -68,7 +68,8 @@ class EnsembleUncertaintyEstimator(UncertaintyEstimator[D]):
             model.eval()
 
     def _mean_and_uncertainty(self, feats: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        preds = torch.stack([m(feats) for m in self.models], dim=1)
+        # (n, members); every estimator returns mean and uncertainty of shape (n,), as the GP does
+        preds = torch.stack([m(feats).squeeze(-1) for m in self.models], dim=1)
         std, mean = torch.std_mean(preds, dim=1, correction=0)
         return mean, std
 
