@@ -1,10 +1,3 @@
-"""Weights & Biases logging that costs nothing when it is off and never takes a run down when it fails.
-
-The wandb run id is stored in the experiment folder, so `--resume` continues the same wandb run
-instead of opening a new one. Metrics are keyed on an `iteration` field (the x-axis of every chart)
-rather than on wandb's internal step, so replaying an iteration after a crash cannot be dropped.
-"""
-
 from typing import Any, Optional
 from pathlib import Path
 import argparse

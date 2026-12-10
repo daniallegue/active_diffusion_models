@@ -104,6 +104,11 @@ class MoleculeProblemSetup(ProblemSetup[DDGraph]):
         if not (is_valid(mol) and is_not_fragmented(mol)):
             return False
         try:
+            # The untouched copy has no ring info, so ring-based predicates raise "RingInfo not initialized"
+            # on every molecule (rings3 and qed05_rings2 read zero hits); QED builds its own. Symmetrised SSSR
+            # is the count sanitisation would give.
+            probe.UpdatePropertyCache(strict=False)
+            Chem.GetSymmSSSR(probe)
             return TARGETS[self.target][0](probe)
         except Exception:
             # A molecule RDKit parses but cannot score (sanitisation edge cases) is not a hit
